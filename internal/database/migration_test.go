@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 21 || dirty {
-		t.Fatalf("expected version 21 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 22 || dirty {
+		t.Fatalf("expected version 22 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -235,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 21 || dirty {
-		t.Fatalf("expected version 21 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 22 || dirty {
+		t.Fatalf("expected version 22 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -3654,5 +3654,220 @@ func TestMigration000021_AuditPreMutationBatchState(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE entity_id = $1`, rID).Scan(&preservedLogs)
 	if preservedLogs != 2 {
 		t.Fatalf("expected 2 preserved audit logs after 21->20->21 cycle, got %d", preservedLogs)
+	}
+}
+
+func TestMigration000022_UnforgeableAuditBatchSnapshot(t *testing.T) {
+	ctx := context.Background()
+	_, migrateURL, pgConnStr, appConnStr := createIsolatedMigrationTestDB(t)
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to resolve migrations directory: %v", err)
+	}
+	m, err := migrate.New("file://"+migrationsDir, migrateURL)
+	if err != nil {
+		t.Fatalf("failed to create migrate instance: %v", err)
+	}
+	defer m.Close()
+
+	if err := m.Migrate(21); err != nil {
+		t.Fatalf("Migrate(21) failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect as postgres: %v", err)
+	}
+	defer pool.Close()
+
+	appPool, err := pgxpool.New(ctx, appConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect as family_app: %v", err)
+	}
+	defer appPool.Close()
+
+	// Seed pre-v22 family, user, account, pending tx, 2 approved batches, staged rows, and pre-existing audit log
+	famID := "22222222-2222-2222-2222-222222222201"
+	usrID := "11111111-1111-1111-1111-111111111101"
+	accID := "33333333-3333-3333-3333-333333333301"
+	txID := "44444444-4444-4444-4444-444444444401"
+	docID := "55555555-5555-5555-5555-555555555501"
+	b1ID := "66666666-6666-6666-6666-666666666601"
+	b2ID := "66666666-6666-6666-6666-666666666602"
+	r1ID := "77777777-7777-7777-7777-777777777701"
+	preAuditID := "88888888-8888-8888-8888-888888888801"
+
+	txSeed, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("seed begin failed: %v", err)
+	}
+	seedStmts := []string{
+		`INSERT INTO public.users (id, email, password_hash, first_name, last_name, is_active) VALUES ('` + usrID + `', 'm22@example.com', 'hash', 'M', '22', TRUE)`,
+		`INSERT INTO public.families (id, name, default_currency) VALUES ('` + famID + `', 'M22 Family', 'RUB')`,
+		`INSERT INTO public.family_members (id, family_id, user_id, role) VALUES (gen_random_uuid(), '` + famID + `', '` + usrID + `', 'owner')`,
+		`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency) VALUES ('` + accID + `', '` + famID + `', '` + usrID + `', 'Main', 'checking', 'RUB')`,
+		`INSERT INTO public.bank_transactions (id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, transaction_time, raw_description) VALUES ('` + txID + `', '` + famID + `', '` + accID + `', 'EXT-M22', repeat('a', 64), 1, -10000, 'RUB', -10000, 'RUB', 'pending', 'purchase', NOW(), 'M22 HOLD')`,
+		`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES (gen_random_uuid(), '` + famID + `', '` + txID + `', '` + accID + `', -10000, 'RUB', 'expense', '` + usrID + `', 'household', NOW(), FALSE, FALSE)`,
+		`INSERT INTO public.statement_documents (id, family_id, uploaded_by_user_id, original_filename, file_size_bytes, content_hash, mime_type, encrypted_content) VALUES ('` + docID + `', '` + famID + `', '` + usrID + `', 'm22.csv', 100, repeat('b', 64), 'text/csv', '\x01')`,
+		`INSERT INTO public.statement_import_batches (id, family_id, account_id, document_id, source_format, parser_version, status, reconciliation_status, batch_revision, approved_batch_revision, approved_by_user_id, approved_at) VALUES ('` + b1ID + `', '` + famID + `', '` + accID + `', '` + docID + `', 'tbank_csv', 'v1', 'approved', 'reconciled', 1, 1, '` + usrID + `', NOW()), ('` + b2ID + `', '` + famID + `', '` + accID + `', '` + docID + `', 'tbank_csv', 'v1', 'approved', 'reconciled', 1, 1, '` + usrID + `', NOW())`,
+		`INSERT INTO public.staged_bank_transactions (id, family_id, batch_id, account_id, row_index, transaction_time, amount_minor, currency, account_amount_minor, account_currency, operation_type, booking_status, raw_description, import_fingerprint, duplicate_status, resolution_action) VALUES ('` + r1ID + `', '` + famID + `', '` + b1ID + `', '` + accID + `', 1, NOW(), -10000, 'RUB', -10000, 'RUB', 'purchase', 'cancelled', 'CANCEL M22', repeat('c', 64), 'new', 'skip_cancelled')`,
+		`INSERT INTO public.audit_logs (id, family_id, user_id, entity_type, entity_id, action, old_values, new_values) VALUES ('` + preAuditID + `', '` + famID + `', '` + usrID + `', 'staged_bank_transaction', '` + r1ID + `', 'pre_v22_baseline', '{"ok":true}'::jsonb, '{"ok":true}'::jsonb)`,
+	}
+	for _, stmt := range seedStmts {
+		if _, err := txSeed.Exec(ctx, stmt); err != nil {
+			_ = txSeed.Rollback(ctx)
+			t.Fatalf("seed statement failed (%s): %v", stmt, err)
+		}
+	}
+	if err := txSeed.Commit(ctx); err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+
+	// 1. Upgrade 21 -> 22
+	if err := m.Migrate(22); err != nil {
+		t.Fatalf("Migrate(22) failed: %v", err)
+	}
+
+	// 2. Verify SECURITY INVOKER and pinned search_path on both trigger functions
+	for _, fn := range []string{"trg_capture_batch_pre_mutation_state", "trg_record_staged_cancellation_decision"} {
+		var prosecdef bool
+		var proconfig []string
+		if err := pool.QueryRow(ctx, `
+			SELECT p.prosecdef, p.proconfig
+			FROM pg_proc p
+			JOIN pg_namespace n ON n.oid = p.pronamespace
+			WHERE n.nspname = 'public' AND p.proname = $1
+		`, fn).Scan(&prosecdef, &proconfig); err != nil {
+			t.Fatalf("inspect %s failed: %v", fn, err)
+		}
+		if prosecdef {
+			t.Fatalf("expected %s to be SECURITY INVOKER, got SECURITY DEFINER", fn)
+		}
+		if len(proconfig) != 1 || proconfig[0] != "search_path=pg_catalog, public, pg_temp" {
+			t.Fatalf("expected pinned search_path on %s, got %v", fn, proconfig)
+		}
+	}
+
+	// 3. Verify family_app cannot forge old_values via GUC or direct column tamper, and multi-batch works
+	txApp, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin family_app tx: %v", err)
+	}
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famID)
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, usrID)
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.batch_pre_state_id', $1, true)`, b1ID)
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.batch_pre_revision', '999', true)`)
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.batch_pre_status', 'FORGED', true)`)
+
+	// Direct tamper attempt inside savepoint must fail closed
+	_, _ = txApp.Exec(ctx, `SAVEPOINT sp_tamper`)
+	if _, err := txApp.Exec(ctx, `UPDATE public.statement_import_batches SET audit_prev_status = 'FORGED' WHERE id = $1`, b1ID); err == nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatal("expected direct UPDATE to audit_prev_status to fail closed")
+	}
+	_, _ = txApp.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_tamper`)
+
+	// Mutate Batch 1 then Batch 2 in same tx, then update staged row of Batch 1
+	if _, err := txApp.Exec(ctx, `
+		UPDATE public.statement_import_batches
+		SET batch_revision = batch_revision + 1, status = 'staged',
+		    approved_by_user_id = NULL, approved_at = NULL, approved_batch_revision = NULL
+		WHERE id = $1
+	`, b1ID); err != nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("update b1 failed: %v", err)
+	}
+	if _, err := txApp.Exec(ctx, `
+		UPDATE public.statement_import_batches
+		SET batch_revision = batch_revision + 1, status = 'staged',
+		    approved_by_user_id = NULL, approved_at = NULL, approved_batch_revision = NULL
+		WHERE id = $1
+	`, b2ID); err != nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("update b2 failed: %v", err)
+	}
+	if _, err := txApp.Exec(ctx, `
+		UPDATE public.staged_bank_transactions
+		SET duplicate_status = 'cancellation_update', resolution_action = 'release_pending', matched_existing_tx_id = $1
+		WHERE id = $2
+	`, txID, r1ID); err != nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("update staged row failed: %v", err)
+	}
+	if err := txApp.Commit(ctx); err != nil {
+		t.Fatalf("commit txApp failed: %v", err)
+	}
+
+	var oldRev, oldApprovedRev, newRev int
+	var oldStatus, newStatus string
+	if err := pool.QueryRow(ctx, `
+		SELECT (old_values->>'batch_revision')::INT,
+		       (old_values->>'approved_batch_revision')::INT,
+		       old_values->>'batch_status',
+		       (new_values->>'batch_revision')::INT,
+		       new_values->>'batch_status'
+		FROM public.audit_logs
+		WHERE entity_id = $1 AND action = 'cancellation_decision_recorded'
+		ORDER BY created_at DESC LIMIT 1
+	`, r1ID).Scan(&oldRev, &oldApprovedRev, &oldStatus, &newRev, &newStatus); err != nil {
+		t.Fatalf("query audit log failed: %v", err)
+	}
+	if oldRev != 1 || oldApprovedRev != 1 || oldStatus != "approved" || newRev != 2 || newStatus != "staged" {
+		t.Fatalf("unexpected audit transition: old=(rev=%d app=%d status=%s) new=(rev=%d status=%s)",
+			oldRev, oldApprovedRev, oldStatus, newRev, newStatus)
+	}
+
+	// 4. Subsequent transaction without batch update MUST NOT reuse committed tx1's audit_prev_*
+	txApp2, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txApp2: %v", err)
+	}
+	_, _ = txApp2.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famID)
+	_, _ = txApp2.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, usrID)
+	if _, err := txApp2.Exec(ctx, `
+		UPDATE public.staged_bank_transactions
+		SET resolution_action = 'skip_cancelled', duplicate_status = 'new', matched_existing_tx_id = NULL
+		WHERE id = $1
+	`, r1ID); err != nil {
+		_ = txApp2.Rollback(ctx)
+		t.Fatalf("txApp2 update failed: %v", err)
+	}
+	if err := txApp2.Commit(ctx); err != nil {
+		t.Fatalf("commit txApp2 failed: %v", err)
+	}
+
+	var tx2OldRev, tx2NewRev int
+	var tx2OldStatus, tx2NewStatus string
+	if err := pool.QueryRow(ctx, `
+		SELECT (old_values->>'batch_revision')::INT,
+		       old_values->>'batch_status',
+		       (new_values->>'batch_revision')::INT,
+		       new_values->>'batch_status'
+		FROM public.audit_logs
+		WHERE entity_id = $1 AND action = 'cancellation_decision_changed'
+		ORDER BY created_at DESC LIMIT 1
+	`, r1ID).Scan(&tx2OldRev, &tx2OldStatus, &tx2NewRev, &tx2NewStatus); err != nil {
+		t.Fatalf("query tx2 audit log failed: %v", err)
+	}
+	if tx2OldRev != 2 || tx2OldStatus != "staged" || tx2NewRev != 2 || tx2NewStatus != "staged" {
+		t.Fatalf("stale audit_prev_* leaked across tx boundary: old=(%d,%s) new=(%d,%s)",
+			tx2OldRev, tx2OldStatus, tx2NewRev, tx2NewStatus)
+	}
+
+	// 5. Clean 22 -> 21 -> 22 cycle preserves all existing audit_logs rows
+	for _, targetVer := range []uint{21, 22} {
+		if err := m.Migrate(targetVer); err != nil && err != migrate.ErrNoChange {
+			t.Fatalf("cycle migration to v%d failed: %v", targetVer, err)
+		}
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 22 || dirty {
+		t.Fatalf("expected clean version 22 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+	var totalLogs int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE entity_id = $1`, r1ID).Scan(&totalLogs)
+	if totalLogs != 3 {
+		t.Fatalf("expected 3 preserved audit logs after 22->21->22 cycle, got %d", totalLogs)
 	}
 }

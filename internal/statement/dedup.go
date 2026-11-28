@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -135,6 +136,14 @@ func TransliterateRussianToLatin(s string) string {
 			sb.WriteString("yu")
 		case 'я', 'Я':
 			sb.WriteString("ya")
+		case 'і', 'І', 'ї', 'Ї':
+			sb.WriteString("i")
+		case 'є', 'Є':
+			sb.WriteString("ye")
+		case 'ґ', 'Ґ':
+			sb.WriteString("g")
+		case 'ў', 'Ў':
+			sb.WriteString("u")
 		default:
 			sb.WriteRune(r)
 		}
@@ -142,15 +151,33 @@ func TransliterateRussianToLatin(s string) string {
 	return sb.String()
 }
 
+// isCombiningMark reports whether r is any Unicode combining mark (Mn, Mc, Me).
+func isCombiningMark(r rune) bool {
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r)
+}
+
+// hasCJKOrIdeograph reports whether s contains at least one CJK / Hangul / Kana rune.
+func hasCJKOrIdeograph(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // CanonicalizeUnicodeForMatching normalizes Unicode text deterministically at the canonical
 // tokenization/matching boundary:
-//  1. Composes to Unicode NFC so decomposed Cyrillic sequences (e.g. Е+U+0308 -> Ё, И+U+0306 -> Й)
-//     and decomposed Latin sequences (e.g. e+U+0301 -> é) unify cleanly.
-//  2. Lowercases the composed string.
+//  1. Composes to Unicode NFC so decomposed Cyrillic sequences (e.g. Е+U+0308 -> Ё, И+U+0306 -> Й),
+//     Turkish dotted I (I+U+0307 -> İ), and decomposed Latin/Greek sequences unify cleanly.
+//  2. Lowercases the composed string (folding German ẞ -> ß and Turkish İ -> i).
 //  3. Preserves Cyrillic letters intact (retaining Cyrillic script semantics for ё, й, etc.)
-//     while folding accented Latin letters (é/è/ê/ë -> e, á/à/â/ä -> a, ñ -> n, ç -> c, etc.)
-//     to their base ASCII Latin letters via per-rune NFD decomposition + stripping unicode.Mn.
-//  4. Drops any stray combining marks (unicode.Mn) so combining marks never split tokens.
+//     while folding accented and non-decomposing Latin letters (é/è/ê/ë -> e, ı -> i, ß -> ss,
+//     ø -> o, ł -> l, æ -> ae, œ -> oe, đ/ð -> d, þ -> th, ħ -> h, ŧ -> t, ŋ -> n, ƒ -> f, etc.)
+//     to base ASCII Latin letters, and accent-folding Greek letters (e.g. έ -> ε) while keeping
+//     all non-Latin/non-Cyrillic script letters intact so distinct foreign-script merchants never collide.
+//  4. Drops combining marks (Mn, Mc, Me) so combining marks never split words into fragments.
 func CanonicalizeUnicodeForMatching(text string) string {
 	composed := strings.ToLower(norm.NFC.String(text))
 	var sb strings.Builder
@@ -161,11 +188,13 @@ func CanonicalizeUnicodeForMatching(text string) string {
 			sb.WriteRune(r)
 			continue
 		}
-		// Fold non-ASCII Latin letters (e.g. é, è, ê, ë, á, à, â, ä, í, ó, ú, ñ, ç, etc.) to base ASCII Latin
+		// Fold non-ASCII Latin letters (accented + non-decomposing Latin) to base ASCII Latin
 		if r > 0x7F && unicode.Is(unicode.Latin, r) {
 			switch r {
 			case 'ß':
 				sb.WriteString("ss")
+			case 'ı':
+				sb.WriteByte('i')
 			case 'ø':
 				sb.WriteByte('o')
 			case 'ł':
@@ -174,19 +203,42 @@ func CanonicalizeUnicodeForMatching(text string) string {
 				sb.WriteString("ae")
 			case 'œ':
 				sb.WriteString("oe")
-			case 'đ':
+			case 'đ', 'ð':
 				sb.WriteByte('d')
+			case 'þ':
+				sb.WriteString("th")
+			case 'ħ':
+				sb.WriteByte('h')
+			case 'ŧ':
+				sb.WriteByte('t')
+			case 'ŋ':
+				sb.WriteByte('n')
+			case 'ƒ':
+				sb.WriteByte('f')
+			case 'ſ':
+				sb.WriteByte('s')
+			case 'ĳ':
+				sb.WriteString("ij")
 			default:
 				for _, dr := range norm.NFD.String(string(r)) {
-					if !unicode.Is(unicode.Mn, dr) {
+					if !isCombiningMark(dr) {
 						sb.WriteRune(dr)
 					}
 				}
 			}
 			continue
 		}
-		// Skip orphan/non-spacing combining marks so they cannot split words into fragments
-		if unicode.Is(unicode.Mn, r) {
+		// Accent-fold Greek letters (e.g. 'έ' -> 'ε', 'ή' -> 'η') while preserving Greek script identity
+		if r > 0x7F && unicode.Is(unicode.Greek, r) {
+			for _, dr := range norm.NFD.String(string(r)) {
+				if !isCombiningMark(dr) {
+					sb.WriteRune(dr)
+				}
+			}
+			continue
+		}
+		// Skip orphan/combining marks so they cannot split words into fragments
+		if isCombiningMark(r) {
 			continue
 		}
 		sb.WriteRune(r)
@@ -194,7 +246,7 @@ func CanonicalizeUnicodeForMatching(text string) string {
 	return sb.String()
 }
 
-// NormalizeForMatching converts text to Unicode-canonicalized, lowercased, transliterated, normalized Latin string.
+// NormalizeForMatching converts text to Unicode-canonicalized, lowercased, transliterated, normalized string.
 func NormalizeForMatching(text string) string {
 	s := CanonicalizeUnicodeForMatching(text)
 	s = TransliterateRussianToLatin(s)
@@ -202,10 +254,13 @@ func NormalizeForMatching(text string) string {
 	return s
 }
 
-// isTokenRune reports whether r is a Cyrillic letter, lowercase ASCII Latin letter, or ASCII digit.
-// Callers must pass runes from CanonicalizeUnicodeForMatching so NFC/NFD and Latin accents are unified.
+// isTokenRune reports whether r is a Unicode letter (ASCII Latin, Cyrillic, Greek, CJK, Non-BMP, etc.)
+// or an ASCII digit. Callers must pass runes from CanonicalizeUnicodeForMatching so NFC/NFD and
+// Latin/Greek accents are unified.
 func isTokenRune(r rune) bool {
-	return (r >= 0x0400 && r <= 0x04FF) || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+		(r >= 0x0400 && r <= 0x04FF) ||
+		unicode.IsLetter(r)
 }
 
 // isAllDigits reports whether s is non-empty and consists solely of ASCII digits '0'..'9'.
@@ -249,12 +304,12 @@ func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo
 		var cleaned strings.Builder
 		cleaned.Grow(len(norm))
 		for _, r := range norm {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || unicode.IsLetter(r) {
 				cleaned.WriteRune(r)
 			}
 		}
 		tok := cleaned.String()
-		if len(tok) < 2 {
+		if utf8.RuneCountInString(tok) < 2 && !hasCJKOrIdeograph(tok) {
 			continue
 		}
 		if filterStopWords && isMerchantStopWord(tok) {
@@ -329,7 +384,7 @@ func TokenizeMerchant(text string) map[string]struct{} {
 		return !isTokenRune(r)
 	})
 	for _, tok := range f {
-		if len(tok) >= 2 { // filter out single-char noise
+		if utf8.RuneCountInString(tok) >= 2 || hasCJKOrIdeograph(tok) { // filter out single-rune noise
 			tokens[tok] = struct{}{}
 		}
 	}
@@ -576,12 +631,25 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 	if len(stTokens) > 0 && len(candTokens) > 0 {
 		shared := 0
 		allSharedNumeric := true
+		hasMixedScriptToken := false
 		for tok, info := range stTokens {
-			if _, ok := candTokens[tok]; ok {
+			if info.hasCyr && info.hasLat {
+				hasMixedScriptToken = true
+			}
+			if candInfo, ok := candTokens[tok]; ok {
 				shared++
 				if !info.isNumeric {
 					allSharedNumeric = false
 				}
+				if candInfo.hasCyr && candInfo.hasLat {
+					hasMixedScriptToken = true
+				}
+			}
+		}
+		for _, info := range candTokens {
+			if info.hasCyr && info.hasLat {
+				hasMixedScriptToken = true
+				break
 			}
 		}
 		if shared == 0 {
@@ -622,9 +690,9 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 
 		// Case 3: Exact meaningful token-set equality (onlySt == 0 && onlyCand == 0)
 		if shared == len(stTokens) && shared == len(candTokens) {
-			if qualifierConflict {
-				// Same parent brand but conflicting product-line/category qualifiers
-				// (e.g. "Sber Bank" vs "Sber Market") -> manual review, never auto-settle.
+			if qualifierConflict || hasMixedScriptToken {
+				// Conflicting product-line/category qualifiers (e.g. "Sber Bank" vs "Sber Market")
+				// or intra-token Cyrillic/Latin homoglyphs (e.g. "Сafé" / "ОZОN") -> manual review, never auto-settle.
 				ev.Classification = MerchantAmbiguous
 				return ev
 			}
@@ -641,9 +709,9 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 		}
 
 		// Case 4: Strict subset overlap (one side is more specific, the other adds no conflicting brand tokens)
-		if allSharedNumeric {
-			// Numeric-only shared token (e.g. "36.6" vs "36.6 Rigla", "24/7" vs "24/7 Express")
-			// is insufficient for automatic settlement -> require manual review.
+		if allSharedNumeric || hasMixedScriptToken {
+			// Numeric-only shared tokens (e.g. "36.6" vs "36.6 Rigla") or intra-token mixed-script
+			// homoglyphs (e.g. "Сafé" vs "Сafé Pushkin") never auto-settle -> require manual review.
 			ev.Classification = MerchantAmbiguous
 			return ev
 		}
@@ -1086,6 +1154,7 @@ func MatchStagedRows(
 	}
 
 	claimedExistingIDs := make(map[uuid.UUID]bool)
+	seenBatchExternalIDs := make(map[string]bool)
 	multiCardAccount, err := accountHasMultipleCards(ctx, tx, familyID, accountID, rows)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine multi-card status: %w", err)
@@ -1135,6 +1204,7 @@ func MatchStagedRows(
 				return nil, fmt.Errorf("failed to query external_id match for row %d: %w", r.RowIndex, err)
 			}
 			if err == nil {
+				seenBatchExternalIDs[extID] = true
 				switch existingStatus {
 				case "posted":
 					claimedExistingIDs[existingID] = true
@@ -1192,13 +1262,35 @@ func MatchStagedRows(
 						continue
 					}
 				case "cancelled":
-					claimedExistingIDs[existingID] = true
-					st.DuplicateStatus = DuplicateStatusConfirmed
-					st.ResolutionAction = ResolutionActionSkipCancelled
-					st.MatchedExistingTxID = &existingID
+					// Only auto-skip when the incoming row is also cancelled.
+					// An incoming posted or pending row sharing an external_id with an already-cancelled
+					// transaction must fail closed into manual review instead of silently discarding it.
+					if st.BookingStatus == "cancelled" {
+						claimedExistingIDs[existingID] = true
+						st.DuplicateStatus = DuplicateStatusConfirmed
+						st.ResolutionAction = ResolutionActionSkipCancelled
+						st.MatchedExistingTxID = &existingID
+						staged[i] = st
+						continue
+					}
+					st.DuplicateStatus = DuplicateStatusPotential
+					st.ResolutionAction = ResolutionActionPending
+					st.MatchedExistingTxID = nil
 					staged[i] = st
 					continue
 				}
+			} else {
+				// No existing bank_transaction for extID yet: guard against duplicate/conflicting
+				// incoming rows sharing the same brand-new external_id within this batch (e.g.
+				// pending + posted or divergent posted rows with the same external_id).
+				if seenBatchExternalIDs[extID] {
+					st.DuplicateStatus = DuplicateStatusPotential
+					st.ResolutionAction = ResolutionActionPending
+					st.MatchedExistingTxID = nil
+					staged[i] = st
+					continue
+				}
+				seenBatchExternalIDs[extID] = true
 			}
 		}
 
