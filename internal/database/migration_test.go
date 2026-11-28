@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 22 || dirty {
-		t.Fatalf("expected version 22 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 23 || dirty {
+		t.Fatalf("expected version 23 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -235,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 22 || dirty {
-		t.Fatalf("expected version 22 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 23 || dirty {
+		t.Fatalf("expected version 23 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -3869,5 +3869,157 @@ func TestMigration000022_UnforgeableAuditBatchSnapshot(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE entity_id = $1`, r1ID).Scan(&totalLogs)
 	if totalLogs != 3 {
 		t.Fatalf("expected 3 preserved audit logs after 22->21->22 cycle, got %d", totalLogs)
+	}
+}
+
+func TestMigration000023_AtomicAccountLockedLifecycle(t *testing.T) {
+	ctx := context.Background()
+	_, migrateURL, pgConnStr, appConnStr := createIsolatedMigrationTestDB(t)
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to resolve migrations directory: %v", err)
+	}
+	m, err := migrate.New("file://"+migrationsDir, migrateURL)
+	if err != nil {
+		t.Fatalf("failed to create migrate instance: %v", err)
+	}
+	defer m.Close()
+
+	if err := m.Migrate(22); err != nil {
+		t.Fatalf("Migrate(22) failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("connect postgres failed: %v", err)
+	}
+	defer pool.Close()
+
+	appPool, err := pgxpool.New(ctx, appConnStr)
+	if err != nil {
+		t.Fatalf("connect family_app failed: %v", err)
+	}
+	defer appPool.Close()
+
+	// Capture exact v22 function definitions for downgrade verification
+	var v22CancelMD5, v22SettleMD5 string
+	if err := pool.QueryRow(ctx, `SELECT md5(pg_get_functiondef('public.cancel_pending_bank_transaction(uuid,uuid,uuid)'::regprocedure))`).Scan(&v22CancelMD5); err != nil {
+		t.Fatalf("capture v22 cancel md5 failed: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT md5(pg_get_functiondef('public.settle_pending_bank_transaction(uuid,uuid,uuid,timestamptz,bigint,character varying,character varying)'::regprocedure))`).Scan(&v22SettleMD5); err != nil {
+		t.Fatalf("capture v22 settle md5 failed: %v", err)
+	}
+
+	// Seed pre-v23 data
+	famID := "22222222-2222-2222-2222-222222222301"
+	usrID := "11111111-1111-1111-1111-111111111301"
+	accID := "33333333-3333-3333-3333-333333333301"
+	txPendID := "44444444-4444-4444-4444-444444444301"
+	txPostID := "44444444-4444-4444-4444-444444444302"
+
+	txSeed, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("seed begin failed: %v", err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO public.users (id, email, password_hash, first_name, last_name, is_active) VALUES ('` + usrID + `', 'm23@example.com', 'hash', 'M', '23', TRUE)`,
+		`INSERT INTO public.families (id, name, default_currency) VALUES ('` + famID + `', 'M23 Family', 'RUB')`,
+		`INSERT INTO public.family_members (id, family_id, user_id, role) VALUES (gen_random_uuid(), '` + famID + `', '` + usrID + `', 'owner')`,
+		`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency) VALUES ('` + accID + `', '` + famID + `', '` + usrID + `', 'Main', 'checking', 'RUB')`,
+		`INSERT INTO public.bank_transactions (id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, transaction_time, raw_description) VALUES ('` + txPendID + `', '` + famID + `', '` + accID + `', 'EXT-M23-P', repeat('a', 64), 1, -10000, 'RUB', -10000, 'RUB', 'pending', 'purchase', NOW(), 'M23 HOLD')`,
+		`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES (gen_random_uuid(), '` + famID + `', '` + txPendID + `', '` + accID + `', -10000, 'RUB', 'expense', '` + usrID + `', 'household', NOW(), FALSE, FALSE)`,
+		`INSERT INTO public.bank_transactions (id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, transaction_time, posted_time, raw_description) VALUES ('` + txPostID + `', '` + famID + `', '` + accID + `', 'EXT-M23-S', repeat('b', 64), 1, -20000, 'RUB', -20000, 'RUB', 'posted', 'purchase', NOW(), NOW(), 'M23 POSTED')`,
+		`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES (gen_random_uuid(), '` + famID + `', '` + txPostID + `', '` + accID + `', -20000, 'RUB', 'expense', '` + usrID + `', 'household', NOW(), FALSE, FALSE)`,
+	} {
+		if _, err := txSeed.Exec(ctx, stmt); err != nil {
+			_ = txSeed.Rollback(ctx)
+			t.Fatalf("seed stmt failed: %v", err)
+		}
+	}
+	if err := txSeed.Commit(ctx); err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+
+	// 1. Upgrade 22 -> 23
+	if err := m.Migrate(23); err != nil {
+		t.Fatalf("Migrate(23) failed: %v", err)
+	}
+
+	// 2. Verify SECURITY DEFINER owner=family_worker, pinned search_path, NO PUBLIC execute, family_app granted
+	for _, sig := range []string{
+		"public.cancel_pending_bank_transaction_atomic(uuid,uuid,uuid)",
+		"public.cancel_pending_bank_transaction(uuid,uuid,uuid)",
+		"public.settle_pending_bank_transaction(uuid,uuid,uuid,timestamptz,bigint,character varying,character varying)",
+	} {
+		var owner string
+		var secdef, pubExec, appExec bool
+		var proconfig []string
+		if err := pool.QueryRow(ctx, `
+			SELECT pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+			       has_function_privilege('public', p.oid, 'EXECUTE'),
+			       has_function_privilege('family_app', p.oid, 'EXECUTE')
+			FROM pg_proc p
+			WHERE p.oid = $1::regprocedure
+		`, sig).Scan(&owner, &secdef, &proconfig, &pubExec, &appExec); err != nil {
+			t.Fatalf("inspect %s failed: %v", sig, err)
+		}
+		if owner != "family_worker" || !secdef || pubExec || !appExec || len(proconfig) != 1 || proconfig[0] != "search_path=pg_catalog, public, pg_temp" {
+			t.Fatalf("invalid catalog metadata for %s: owner=%s secdef=%v pubExec=%v appExec=%v proconfig=%v",
+				sig, owner, secdef, pubExec, appExec, proconfig)
+		}
+	}
+
+	// 3. Verify cancel_pending_bank_transaction_atomic semantics as family_app:
+	//    1st call -> true, 2nd call -> false, posted tx -> error
+	txApp, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin family_app tx failed: %v", err)
+	}
+	_, _ = txApp.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famID)
+	var first, second bool
+	if err := txApp.QueryRow(ctx, `SELECT public.cancel_pending_bank_transaction_atomic($1, $2, $3)`, famID, accID, txPendID).Scan(&first); err != nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("first cancel_atomic failed: %v", err)
+	}
+	if err := txApp.QueryRow(ctx, `SELECT public.cancel_pending_bank_transaction_atomic($1, $2, $3)`, famID, accID, txPendID).Scan(&second); err != nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("second cancel_atomic failed: %v", err)
+	}
+	if !first || second {
+		_ = txApp.Rollback(ctx)
+		t.Fatalf("expected (first=true, second=false), got (%v, %v)", first, second)
+	}
+	_, _ = txApp.Exec(ctx, `SAVEPOINT sp_post`)
+	var dummy bool
+	if err := txApp.QueryRow(ctx, `SELECT public.cancel_pending_bank_transaction_atomic($1, $2, $3)`, famID, accID, txPostID).Scan(&dummy); err == nil {
+		_ = txApp.Rollback(ctx)
+		t.Fatal("expected cancel_atomic on posted tx to raise exception")
+	}
+	_, _ = txApp.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_post`)
+	if err := txApp.Commit(ctx); err != nil {
+		t.Fatalf("commit txApp failed: %v", err)
+	}
+
+	// 4. Clean 23 -> 22 -> 23 cycle and verify exact v22 restoration on downgrade
+	if err := m.Migrate(22); err != nil {
+		t.Fatalf("downgrade 23->22 failed: %v", err)
+	}
+	var downCancelMD5, downSettleMD5 string
+	var atomicCount int
+	_ = pool.QueryRow(ctx, `SELECT md5(pg_get_functiondef('public.cancel_pending_bank_transaction(uuid,uuid,uuid)'::regprocedure))`).Scan(&downCancelMD5)
+	_ = pool.QueryRow(ctx, `SELECT md5(pg_get_functiondef('public.settle_pending_bank_transaction(uuid,uuid,uuid,timestamptz,bigint,character varying,character varying)'::regprocedure))`).Scan(&downSettleMD5)
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname = 'cancel_pending_bank_transaction_atomic'`).Scan(&atomicCount)
+	if downCancelMD5 != v22CancelMD5 || downSettleMD5 != v22SettleMD5 || atomicCount != 0 {
+		t.Fatalf("v22 restoration mismatch: cancelEq=%v settleEq=%v atomicCount=%d",
+			downCancelMD5 == v22CancelMD5, downSettleMD5 == v22SettleMD5, atomicCount)
+	}
+
+	if err := m.Migrate(23); err != nil {
+		t.Fatalf("re-upgrade 22->23 failed: %v", err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 23 || dirty {
+		t.Fatalf("expected clean version 23 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
 	}
 }

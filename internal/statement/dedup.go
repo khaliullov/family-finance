@@ -279,19 +279,92 @@ func isAllDigits(s string) bool {
 // significantTokenInfo retains the normalized token alongside the raw scripts and numeric
 // classification observed prior to transliteration. This allows cross-script phonetic
 // matching even when a description mixes boilerplate in one script with a merchant name
-// in another (e.g. "Оплата AUCHAN MOSCOW" vs "Ашан"), while preserving digits consistently.
+// in another (e.g. "Оплата AUCHAN MOSCOW" vs "Ашан"), while preserving digits consistently
+// and flagging any intra-token mixture of incompatible scripts (e.g. Latin+Cyrillic or Latin+Greek
+// homoglyphs) so they can never be auto-settled.
 type significantTokenInfo struct {
-	norm      string
-	hasCyr    bool
-	hasLat    bool
-	isNumeric bool
+	norm           string
+	hasCyr         bool
+	hasLat         bool
+	hasMixedScript bool
+	isNumeric      bool
+}
+
+type unicodeScript uint8
+
+const (
+	scriptNone unicodeScript = iota
+	scriptLatin
+	scriptCyrillic
+	scriptGreek
+	scriptJapanese // Han + Hiragana + Katakana (compatible Japanese script family)
+	scriptHangul
+	scriptArabic
+	scriptHebrew
+	scriptArmenian
+	scriptGeorgian
+	scriptOtherLetter
+)
+
+// runeScript classifies a canonicalized Unicode letter into its script family.
+// Non-letter runes (digits, punctuation, symbols) return scriptNone.
+// Han, Hiragana, and Katakana map to scriptJapanese because legitimate Japanese merchant names
+// routinely combine Kanji and Kana within a single unspaced token (e.g. "東京カフェ").
+func runeScript(r rune) unicodeScript {
+	switch {
+	case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || unicode.Is(unicode.Latin, r):
+		return scriptLatin
+	case (r >= 0x0400 && r <= 0x04FF) || unicode.Is(unicode.Cyrillic, r):
+		return scriptCyrillic
+	case unicode.Is(unicode.Greek, r):
+		return scriptGreek
+	case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+		return scriptJapanese
+	case unicode.Is(unicode.Hangul, r):
+		return scriptHangul
+	case unicode.Is(unicode.Arabic, r):
+		return scriptArabic
+	case unicode.Is(unicode.Hebrew, r):
+		return scriptHebrew
+	case unicode.Is(unicode.Armenian, r):
+		return scriptArmenian
+	case unicode.Is(unicode.Georgian, r):
+		return scriptGeorgian
+	case unicode.IsLetter(r):
+		return scriptOtherLetter
+	default:
+		return scriptNone
+	}
+}
+
+// hasMixedScriptsInToken reports whether a single raw canonicalized token mixes two or more
+// distinct incompatible Unicode letter scripts (e.g., Latin+Cyrillic "Сafé"/"ОZОN",
+// Latin+Greek "Cαfe"/"Ηotel"/"Αlpha", Cyrillic+Greek, etc.). Digits do not count as a script,
+// and separate words using different scripts (e.g., "Оплата STARBUCKS", "Яндекс Go") are NOT
+// flagged because each individual token is single-script.
+func hasMixedScriptsInToken(rw string) bool {
+	var seen unicodeScript
+	for _, r := range rw {
+		sc := runeScript(r)
+		if sc == scriptNone {
+			continue
+		}
+		if seen == scriptNone {
+			seen = sc
+		} else if sc != seen {
+			return true
+		}
+	}
+	return false
 }
 
 // extractTokenInfos is the single canonical tokenizer for merchant matching.
-// It canonicalizes Unicode (NFC Cyrillic composition + Latin diacritic folding),
-// splits on non-alphanumeric (Latin/Cyrillic/digit) boundaries, transliterates and normalizes
-// each token while preserving digits and leading zeros, removes single-character noise (< 2 chars),
-// and optionally filters stop/category words.
+// It canonicalizes Unicode (NFC composition + Latin/Greek accent folding),
+// splits on non-alphanumeric Unicode letter/digit boundaries, enforces minimum length on the
+// pre-transliteration raw token (preventing 1-character expansions like "X"->"ks" or "Я"->"ya"
+// from creating artificial multi-character collisions while preserving CJK ideographs),
+// transliterates and normalizes each token while preserving digits and leading zeros,
+// flags intra-token multi-script homoglyphs, and optionally filters stop/category words.
 func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo {
 	canonical := CanonicalizeUnicodeForMatching(text)
 	rawWords := strings.FieldsFunc(canonical, func(r rune) bool {
@@ -300,6 +373,12 @@ func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo
 	seen := make(map[string]int)
 	var infos []significantTokenInfo
 	for _, rw := range rawWords {
+		// Enforce minimum token length BEFORE multi-character transliteration/expansion
+		// so single-character merchant identifiers ("X", "Я", "Щ", etc.) never expand into
+		// artificial 2+ character tokens ("ks", "ya", "shch"). Legitimate CJK ideographs are preserved.
+		if utf8.RuneCountInString(rw) < 2 && !hasCJKOrIdeograph(rw) {
+			continue
+		}
 		norm := NormalizeForMatching(rw)
 		var cleaned strings.Builder
 		cleaned.Grow(len(norm))
@@ -317,17 +396,20 @@ func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo
 		}
 		cyr := hasCyrillic(rw)
 		lat := hasLatin(rw)
+		mixed := hasMixedScriptsInToken(rw)
 		if idx, exists := seen[tok]; exists {
 			infos[idx].hasCyr = infos[idx].hasCyr || cyr
 			infos[idx].hasLat = infos[idx].hasLat || lat
+			infos[idx].hasMixedScript = infos[idx].hasMixedScript || mixed
 			continue
 		}
 		seen[tok] = len(infos)
 		infos = append(infos, significantTokenInfo{
-			norm:      tok,
-			hasCyr:    cyr,
-			hasLat:    lat,
-			isNumeric: isAllDigits(tok),
+			norm:           tok,
+			hasCyr:         cyr,
+			hasLat:         lat,
+			hasMixedScript: mixed,
+			isNumeric:      isAllDigits(tok),
 		})
 	}
 	return infos
@@ -633,7 +715,7 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 		allSharedNumeric := true
 		hasMixedScriptToken := false
 		for tok, info := range stTokens {
-			if info.hasCyr && info.hasLat {
+			if info.hasMixedScript {
 				hasMixedScriptToken = true
 			}
 			if candInfo, ok := candTokens[tok]; ok {
@@ -641,13 +723,13 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 				if !info.isNumeric {
 					allSharedNumeric = false
 				}
-				if candInfo.hasCyr && candInfo.hasLat {
+				if candInfo.hasMixedScript {
 					hasMixedScriptToken = true
 				}
 			}
 		}
 		for _, info := range candTokens {
-			if info.hasCyr && info.hasLat {
+			if info.hasMixedScript {
 				hasMixedScriptToken = true
 				break
 			}
@@ -1126,6 +1208,141 @@ func isHomogeneousMultiplicity(matches []fingerprintMatchRow) bool {
 	return true
 }
 
+// externalIDExistingTx holds the full four-dimensional identity of an existing bank_transaction
+// matched by provider external_id:
+//   - Provider identity:  external_id
+//   - Financial identity: account_amount_minor, account_currency, amount_minor, currency
+//   - Content identity:   fingerprint_hash (plus verified lifecycle-appropriate fingerprint aliases)
+//   - Lifecycle identity: booking_status
+//
+// Provider identity alone MUST NEVER silently erase a financially distinct or conflicting operation.
+type externalIDExistingTx struct {
+	id                 uuid.UUID
+	bookingStatus      string
+	accountAmountMinor int64
+	accountCurrency    string
+	amountMinor        int64
+	currency           string
+	fingerprintHash    string
+	hasVerifiedAlias   bool
+	hasSettledAlias    bool
+}
+
+// lookupExternalIDExistingTx retrieves the complete financial, content, and lifecycle identity
+// for an existing bank_transaction matching (familyID, accountID, extID).
+func lookupExternalIDExistingTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID uuid.UUID,
+	extID, incomingFp, incomingStatus string,
+) (*externalIDExistingTx, error) {
+	var ex externalIDExistingTx
+	err := tx.QueryRow(ctx, `
+		SELECT bt.id, bt.booking_status,
+		       bt.account_amount_minor, bt.account_currency,
+		       bt.amount_minor, bt.currency,
+		       bt.fingerprint_hash,
+		       EXISTS (
+		           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
+		           WHERE fa.family_id = bt.family_id
+		             AND fa.account_id = bt.account_id
+		             AND fa.bank_transaction_id = bt.id
+		             AND fa.fingerprint_hash = $4
+		             AND (
+		                 ($5 = 'posted' AND fa.alias_type IN ('initial_posted', 'settled_posted'))
+		                 OR ($5 = 'pending' AND fa.alias_type = 'initial_pending')
+		             )
+		       ) AS has_verified_alias,
+		       EXISTS (
+		           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa_s
+		           WHERE fa_s.family_id = bt.family_id
+		             AND fa_s.account_id = bt.account_id
+		             AND fa_s.bank_transaction_id = bt.id
+		             AND fa_s.alias_type = 'settled_posted'
+		       ) AS has_settled_alias
+		FROM public.bank_transactions bt
+		WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.external_id = $3
+		LIMIT 1
+	`, familyID, accountID, extID, incomingFp, incomingStatus).Scan(
+		&ex.id, &ex.bookingStatus,
+		&ex.accountAmountMinor, &ex.accountCurrency,
+		&ex.amountMinor, &ex.currency,
+		&ex.fingerprintHash, &ex.hasVerifiedAlias, &ex.hasSettledAlias,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &ex, nil
+}
+
+// sameFinancialIdentity reports whether existing and incoming carry identical account & operation
+// amounts and currencies (case-insensitive currency comparison).
+func (ex *externalIDExistingTx) sameFinancialIdentity(accountAmountMinor int64, accountCurrency string, amountMinor int64, currency string) bool {
+	return ex.accountAmountMinor == accountAmountMinor &&
+		strings.EqualFold(strings.TrimSpace(ex.accountCurrency), strings.TrimSpace(accountCurrency)) &&
+		ex.amountMinor == amountMinor &&
+		strings.EqualFold(strings.TrimSpace(ex.currency), strings.TrimSpace(currency))
+}
+
+// sameCurrenciesAndSign reports whether currencies match and amounts do not flip debit/credit sign.
+func (ex *externalIDExistingTx) sameCurrenciesAndSign(accountAmountMinor int64, accountCurrency string, currency string) bool {
+	if !strings.EqualFold(strings.TrimSpace(ex.accountCurrency), strings.TrimSpace(accountCurrency)) {
+		return false
+	}
+	if strings.TrimSpace(ex.currency) != "" && strings.TrimSpace(currency) != "" &&
+		!strings.EqualFold(strings.TrimSpace(ex.currency), strings.TrimSpace(currency)) {
+		return false
+	}
+	if (ex.accountAmountMinor < 0 && accountAmountMinor > 0) || (ex.accountAmountMinor > 0 && accountAmountMinor < 0) {
+		return false
+	}
+	return true
+}
+
+// isVerifiedPostedDuplicate reports whether an incoming posted row is an exact, semantically
+// justified duplicate of an existing posted bank_transaction (matching financial identity AND
+// content identity via canonical fingerprint, verified posted alias, or pre-000017 legacy fallback).
+func (ex *externalIDExistingTx) isVerifiedPostedDuplicate(
+	accountAmountMinor int64, accountCurrency string,
+	amountMinor int64, currency string,
+	incomingFp, legacyPendingFp string,
+) bool {
+	if ex.bookingStatus != "posted" {
+		return false
+	}
+	if !ex.sameFinancialIdentity(accountAmountMinor, accountCurrency, amountMinor, currency) {
+		return false
+	}
+	if ex.fingerprintHash == incomingFp || ex.hasVerifiedAlias {
+		return true
+	}
+	if legacyPendingFp != "" && !ex.hasSettledAlias && ex.fingerprintHash == legacyPendingFp {
+		return true
+	}
+	return false
+}
+
+// isVerifiedPendingReimportOfPosted reports whether an incoming pending row is a verified
+// re-import of the original authorization hold for an already-settled posted transaction.
+func (ex *externalIDExistingTx) isVerifiedPendingReimportOfPosted(
+	accountAmountMinor int64, accountCurrency string,
+	amountMinor int64, currency string,
+	incomingFp string,
+) bool {
+	if ex.bookingStatus != "posted" {
+		return false
+	}
+	if !ex.sameCurrenciesAndSign(accountAmountMinor, accountCurrency, currency) {
+		return false
+	}
+	// Exact original pending fingerprint (canonical on settled tx or initial_pending alias)
+	// safely handles settlement FX/tip amount adjustments without dropping unrelated rows.
+	if ex.fingerprintHash == incomingFp || ex.hasVerifiedAlias {
+		return true
+	}
+	return false
+}
+
 // MatchStagedRows evaluates staged rows against existing committed transactions in the database.
 // Implements:
 // 1. Exact Source External ID deduplication & settlement/cancellation candidate matching.
@@ -1188,35 +1405,74 @@ func MatchStagedRows(
 			ResolutionAction:   ResolutionActionCommit,
 		}
 
-		// 1. Priority 1: Match by Source External ID
+		// 1. Priority 1: Match by Source External ID (enforcing provider + financial + content + lifecycle identity)
 		if r.SourceExternalID != nil && strings.TrimSpace(*r.SourceExternalID) != "" {
 			extID := strings.TrimSpace(*r.SourceExternalID)
-			var existingID uuid.UUID
-			var existingStatus string
-			var existingFp string
-			err := tx.QueryRow(ctx, `
-				SELECT id, booking_status, fingerprint_hash
-				FROM public.bank_transactions
-				WHERE family_id = $1 AND account_id = $2 AND external_id = $3
-				LIMIT 1
-			`, familyID, accountID, extID).Scan(&existingID, &existingStatus, &existingFp)
+			ex, err := lookupExternalIDExistingTx(ctx, tx, familyID, accountID, extID, fp, st.BookingStatus)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, fmt.Errorf("failed to query external_id match for row %d: %w", r.RowIndex, err)
 			}
 			if err == nil {
 				seenBatchExternalIDs[extID] = true
-				switch existingStatus {
+				existingID := ex.id
+				switch ex.bookingStatus {
 				case "posted":
-					claimedExistingIDs[existingID] = true
-					st.DuplicateStatus = DuplicateStatusConfirmed
-					st.ResolutionAction = ResolutionActionSkipDuplicate
-					st.MatchedExistingTxID = &existingID
-					staged[i] = st
-					continue
+					switch st.BookingStatus {
+					case "posted":
+						legacyPendingFp := ComputeImportFingerprint(
+							accountID, "pending", nil, st.TransactionTime,
+							st.AccountAmountMinor, st.AccountCurrency, st.RawDescription,
+						)
+						if ex.isVerifiedPostedDuplicate(
+							st.AccountAmountMinor, st.AccountCurrency,
+							st.AmountMinor, st.Currency,
+							fp, legacyPendingFp,
+						) {
+							claimedExistingIDs[existingID] = true
+							st.DuplicateStatus = DuplicateStatusConfirmed
+							st.ResolutionAction = ResolutionActionSkipDuplicate
+							st.MatchedExistingTxID = &existingID
+							staged[i] = st
+							continue
+						}
+						// Financially or content-distinct posted row colliding on external_id -> manual review (fail closed).
+						st.DuplicateStatus = DuplicateStatusPotential
+						st.ResolutionAction = ResolutionActionPending
+						st.MatchedExistingTxID = nil
+						staged[i] = st
+						continue
+					case "pending":
+						if ex.isVerifiedPendingReimportOfPosted(
+							st.AccountAmountMinor, st.AccountCurrency,
+							st.AmountMinor, st.Currency,
+							fp,
+						) {
+							claimedExistingIDs[existingID] = true
+							st.DuplicateStatus = DuplicateStatusConfirmed
+							st.ResolutionAction = ResolutionActionSkipDuplicate
+							st.MatchedExistingTxID = &existingID
+							staged[i] = st
+							continue
+						}
+						// Pending row with unverified fingerprint/currency against posted external_id -> manual review.
+						st.DuplicateStatus = DuplicateStatusPotential
+						st.ResolutionAction = ResolutionActionPending
+						st.MatchedExistingTxID = nil
+						staged[i] = st
+						continue
+					case "cancelled":
+						// Conflicting lifecycle: bank reports cancelled for an already-posted external_id -> manual review.
+						st.DuplicateStatus = DuplicateStatusPotential
+						st.ResolutionAction = ResolutionActionPending
+						st.MatchedExistingTxID = nil
+						staged[i] = st
+						continue
+					}
 				case "pending":
 					if st.BookingStatus == "posted" {
-						// Never permit two incoming rows in the same batch to claim the same pending settlement target.
-						if claimedExistingIDs[existingID] {
+						// Never permit two incoming rows in the same batch to claim the same pending settlement target,
+						// and reject currency/sign mismatches into manual review.
+						if claimedExistingIDs[existingID] || !ex.sameCurrenciesAndSign(st.AccountAmountMinor, st.AccountCurrency, st.Currency) {
 							st.DuplicateStatus = DuplicateStatusPotential
 							st.ResolutionAction = ResolutionActionPending
 							st.MatchedExistingTxID = nil
@@ -1230,7 +1486,7 @@ func MatchStagedRows(
 						staged[i] = st
 						continue
 					} else if st.BookingStatus == "cancelled" {
-						if claimedExistingIDs[existingID] {
+						if claimedExistingIDs[existingID] || !ex.sameCurrenciesAndSign(st.AccountAmountMinor, st.AccountCurrency, st.Currency) {
 							st.DuplicateStatus = DuplicateStatusPotential
 							st.ResolutionAction = ResolutionActionPending
 							st.MatchedExistingTxID = nil
@@ -1245,9 +1501,11 @@ func MatchStagedRows(
 						continue
 					} else if st.BookingStatus == "pending" {
 						// Pending-to-pending with matching external_id:
-						// - Unclaimed + identical fingerprint -> confirmed duplicate hold re-import (skip_duplicate).
-						// - Changed fingerprint (modified pending hold details) or already claimed -> manual review (fail closed).
-						if !claimedExistingIDs[existingID] && existingFp == fp {
+						// - Unclaimed + identical financial identity + identical fingerprint -> confirmed duplicate hold re-import.
+						// - Changed fingerprint/amount/currency or already claimed -> manual review (fail closed).
+						if !claimedExistingIDs[existingID] &&
+							ex.sameFinancialIdentity(st.AccountAmountMinor, st.AccountCurrency, st.AmountMinor, st.Currency) &&
+							ex.fingerprintHash == fp {
 							claimedExistingIDs[existingID] = true
 							st.DuplicateStatus = DuplicateStatusConfirmed
 							st.ResolutionAction = ResolutionActionSkipDuplicate
@@ -1262,10 +1520,11 @@ func MatchStagedRows(
 						continue
 					}
 				case "cancelled":
-					// Only auto-skip when the incoming row is also cancelled.
-					// An incoming posted or pending row sharing an external_id with an already-cancelled
-					// transaction must fail closed into manual review instead of silently discarding it.
-					if st.BookingStatus == "cancelled" {
+					// Only auto-skip when the incoming row is also cancelled with matching financial identity.
+					// An incoming posted or pending row (or financially distinct cancelled row) sharing an
+					// external_id with an already-cancelled transaction must fail closed into manual review.
+					if st.BookingStatus == "cancelled" &&
+						ex.sameFinancialIdentity(st.AccountAmountMinor, st.AccountCurrency, st.AmountMinor, st.Currency) {
 						claimedExistingIDs[existingID] = true
 						st.DuplicateStatus = DuplicateStatusConfirmed
 						st.ResolutionAction = ResolutionActionSkipCancelled

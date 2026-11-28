@@ -1170,38 +1170,50 @@ func (s *Service) PromoteBatch(
 				// for auto-staged 'new' rows (explicit user overrides of duplicate/potential rows to 'commit' are honored).
 				if row.DuplicateStatus == DuplicateStatusNew {
 					if row.SourceExternalID != nil && strings.TrimSpace(*row.SourceExternalID) != "" {
-						var matchedExtTxID uuid.UUID
-						var matchedExtStatus string
-						var matchedExtAmount int64
-						var matchedExtFp string
-						err = tx.QueryRow(ctx, `
-							SELECT id, booking_status, account_amount_minor, fingerprint_hash
-							FROM public.bank_transactions
-							WHERE family_id = $1 AND account_id = $2 AND external_id = $3
-							LIMIT 1
-						`, familyID, accountID, strings.TrimSpace(*row.SourceExternalID)).Scan(
-							&matchedExtTxID, &matchedExtStatus, &matchedExtAmount, &matchedExtFp,
-						)
+						extID := strings.TrimSpace(*row.SourceExternalID)
+						ex, err := lookupExternalIDExistingTx(ctx, tx, familyID, accountID, extID, row.ImportFingerprint, row.BookingStatus)
 						if err == nil {
 							safeToSkip := false
 							switch row.BookingStatus {
 							case "posted":
-								// Only auto-skip an incoming posted row if the existing external_id transaction
-								// is already posted with an identical account amount. If the existing row is
-								// pending (unsettled hold), cancelled, or has a divergent amount, fail closed!
-								safeToSkip = (matchedExtStatus == "posted" && matchedExtAmount == row.AccountAmountMinor)
+								legacyPendingFp := ComputeImportFingerprint(
+									accountID, "pending", nil, row.TransactionTime,
+									row.AccountAmountMinor, row.AccountCurrency, row.RawDescription,
+								)
+								// Only auto-skip an incoming posted row when existing external_id is already posted
+								// with exact financial identity (account & operation amounts/currencies) AND verified
+								// content identity (canonical fingerprint, posted alias, or legacy fallback).
+								safeToSkip = ex.isVerifiedPostedDuplicate(
+									row.AccountAmountMinor, row.AccountCurrency,
+									row.AmountMinor, row.Currency,
+									row.ImportFingerprint, legacyPendingFp,
+								)
 							case "pending":
-								// An incoming pending hold can be safely skipped if the external_id is already
-								// posted/cancelled, or already exists as an identical pending hold.
-								safeToSkip = (matchedExtStatus == "posted" || matchedExtStatus == "cancelled" ||
-									(matchedExtStatus == "pending" && matchedExtFp == row.ImportFingerprint))
+								// An incoming pending hold can be safely skipped only when:
+								//   - existing is posted and verified as originating from this pending hold fingerprint, OR
+								//   - existing is pending with identical financial identity and identical fingerprint.
+								// Any conflict (including existing cancelled or divergent pending details) fails closed.
+								if ex.bookingStatus == "posted" {
+									safeToSkip = ex.isVerifiedPendingReimportOfPosted(
+										row.AccountAmountMinor, row.AccountCurrency,
+										row.AmountMinor, row.Currency,
+										row.ImportFingerprint,
+									)
+								} else if ex.bookingStatus == "pending" {
+									safeToSkip = ex.sameFinancialIdentity(
+										row.AccountAmountMinor, row.AccountCurrency,
+										row.AmountMinor, row.Currency,
+									) && ex.fingerprintHash == row.ImportFingerprint
+								}
 							}
 							if !safeToSkip {
-								return fmt.Errorf("%w: concurrent external_id conflict for row %d (existing status=%s amount=%d vs incoming status=%s amount=%d); re-review required",
-									ErrUnresolvedStagedRows, row.RowIndex, matchedExtStatus, matchedExtAmount, row.BookingStatus, row.AccountAmountMinor)
+								return fmt.Errorf("%w: concurrent external_id financial/content conflict for row %d (existing status=%s amount=%d %s/%d %s vs incoming status=%s amount=%d %s/%d %s); re-review required",
+									ErrUnresolvedStagedRows, row.RowIndex,
+									ex.bookingStatus, ex.accountAmountMinor, ex.accountCurrency, ex.amountMinor, ex.currency,
+									row.BookingStatus, row.AccountAmountMinor, row.AccountCurrency, row.AmountMinor, row.Currency)
 							}
-							claimedPreExistingIDs[matchedExtTxID] = true
-							if err := markConcurrentlySkipped(row, matchedExtTxID, "concurrent_external_id_match"); err != nil {
+							claimedPreExistingIDs[ex.id] = true
+							if err := markConcurrentlySkipped(row, ex.id, "concurrent_external_id_match"); err != nil {
 								return err
 							}
 							continue
@@ -1376,19 +1388,18 @@ func (s *Service) PromoteBatch(
 					return fmt.Errorf("cannot release pending hold for row %d: missing matched existing transaction ID", row.RowIndex)
 				}
 
-				// Inspect target status under the held accounts FOR UPDATE lock before invoking
-				// cancel_pending_bank_transaction so concurrent cross-batch cancellations never
-				// double-count TransactionsCancelled or leave stale release_pending lineage.
-				var targetStatus string
+				// Execute atomic account-locked cancellation via SECURITY DEFINER routine.
+				// Returns TRUE iff THIS invocation transitioned pending -> cancelled; returns FALSE
+				// iff the hold was already cancelled by another transaction (zero TOCTOU window).
+				// Fails closed with an error if the hold is already posted, missing, or mismatched.
+				var cancelledByUs bool
 				err := tx.QueryRow(ctx, `
-					SELECT booking_status
-					FROM public.bank_transactions
-					WHERE family_id = $1 AND account_id = $2 AND id = $3
-				`, familyID, accountID, *row.MatchedExistingTxID).Scan(&targetStatus)
+					SELECT public.cancel_pending_bank_transaction_atomic($1, $2, $3)
+				`, familyID, accountID, *row.MatchedExistingTxID).Scan(&cancelledByUs)
 				if err != nil {
-					return fmt.Errorf("failed to inspect pending transaction %s for cancellation on row %d: %w", *row.MatchedExistingTxID, row.RowIndex, err)
+					return fmt.Errorf("failed to cancel pending transaction for row %d: %w", row.RowIndex, err)
 				}
-				if targetStatus == "cancelled" {
+				if !cancelledByUs {
 					if _, err := tx.Exec(ctx, `
 						UPDATE public.staged_bank_transactions
 						SET duplicate_status = $1,
@@ -1413,14 +1424,6 @@ func (s *Service) PromoteBatch(
 					}
 					result.TransactionsSkipped++
 					continue
-				}
-
-				// Execute atomic cancellation via SECURITY DEFINER routine (fails closed if posted)
-				_, err = tx.Exec(ctx, `
-					SELECT public.cancel_pending_bank_transaction($1, $2, $3)
-				`, familyID, accountID, *row.MatchedExistingTxID)
-				if err != nil {
-					return fmt.Errorf("failed to cancel pending transaction for row %d: %w", row.RowIndex, err)
 				}
 				result.TransactionsCancelled++
 

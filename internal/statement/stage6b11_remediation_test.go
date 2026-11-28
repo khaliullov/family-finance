@@ -163,10 +163,12 @@ func TestStage6B11_Finding001_ExternalIDConflictAndMultiplicity(t *testing.T) {
 			t.Fatalf("same EXT-A expected confirmed_duplicate/skip_duplicate, got %s/%s", stSame[0].DuplicateStatus, stSame[0].ResolutionAction)
 		}
 
-		// 5. Same non-empty EXT-A with DIFFERENT fingerprint -> still matched by Priority 1 external_id!
+		// 5. Same non-empty EXT-A with DIFFERENT amount & description/fingerprint -> Stage 6B.17 (FINDING-6B16-001)
+		//    enforces financial & content identity on Priority 1 external_id matches, failing closed to
+		//    potential_duplicate / pending (MatchedExistingTxID = nil) rather than silently discarding -77700.
 		_, stDiffFP := createApprovedBatchWithRows(t, famID, usrID, accID, []StagedRowDTO{makeRow(1, sptr("EXT-A"), "Other Description", -77700)}, true)
-		if stDiffFP[0].DuplicateStatus != DuplicateStatusConfirmed || stDiffFP[0].ResolutionAction != ResolutionActionSkipDuplicate || stDiffFP[0].MatchedExistingTxID == nil {
-			t.Fatalf("same EXT-A diff fp expected confirmed_duplicate/skip_duplicate, got %s/%s", stDiffFP[0].DuplicateStatus, stDiffFP[0].ResolutionAction)
+		if stDiffFP[0].DuplicateStatus != DuplicateStatusPotential || stDiffFP[0].ResolutionAction != ResolutionActionPending || stDiffFP[0].MatchedExistingTxID != nil {
+			t.Fatalf("same EXT-A diff amount/fp expected potential_duplicate/pending/nil, got %s/%s matched=%v", stDiffFP[0].DuplicateStatus, stDiffFP[0].ResolutionAction, stDiffFP[0].MatchedExistingTxID)
 		}
 	})
 
