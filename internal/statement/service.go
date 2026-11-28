@@ -605,19 +605,22 @@ func (s *Service) UpdateStagedRow(
 			}
 		}
 
-		// 9. Update row
-		err = s.repo.UpdateStagedRow(ctx, tx, familyID, rowID, req.CategoryID, req.OperationType, req.ResolutionAction, req.MatchedExistingTxID)
-		if err != nil {
-			return err
-		}
-
-		// 6. Increment batch revision & revoke approval if previously approved
+		// 9. Enforce canonical parent->child lock order (statement_import_batches ROW EXCLUSIVE before
+		//    staged_bank_transactions ROW EXCLUSIVE) and increment batch revision / revoke prior approval
+		//    FIRST so trg_record_staged_cancellation_decision observes the post-mutation batch_revision,
+		//    approved_batch_revision, and batch_status atomically within this transaction.
 		_, err = s.repo.IncrementBatchRevision(ctx, tx, familyID, batchID)
 		if err != nil {
 			return err
 		}
 
-		// 7. Audit log
+		// 10. Update staged row
+		err = s.repo.UpdateStagedRow(ctx, tx, familyID, rowID, req.CategoryID, req.OperationType, req.ResolutionAction, req.MatchedExistingTxID)
+		if err != nil {
+			return err
+		}
+
+		// 11. Audit log
 		_ = recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", rowID, "staged_row_updated", map[string]any{
 			"category_id":       row.CategoryID,
 			"operation_type":    row.OperationType,
@@ -777,6 +780,19 @@ func (s *Service) CreateReconciliationOverride(
 	var override StatementReconciliationOverride
 
 	err := database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		// Lock parent batch FOR UPDATE first (canonical parent -> child lock order)
+		var lockedStatus string
+		if err := tx.QueryRow(ctx, `
+			SELECT status FROM public.statement_import_batches
+			WHERE family_id = $1 AND id = $2
+			FOR UPDATE
+		`, familyID, batchID).Scan(&lockedStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrBatchNotFound
+			}
+			return fmt.Errorf("failed to lock batch: %w", err)
+		}
+
 		batch, err := s.repo.GetBatchByID(ctx, tx, familyID, batchID)
 		if err != nil {
 			return err
@@ -815,13 +831,13 @@ func (s *Service) CreateReconciliationOverride(
 			CreatedAt:              time.Now().UTC(),
 		}
 
-		if err := s.repo.InsertReconciliationOverride(ctx, tx, &override); err != nil {
+		// Invalidate any approval and increment revision FIRST (parent batch ROW EXCLUSIVE)
+		_, err = s.repo.IncrementBatchRevision(ctx, tx, familyID, batchID)
+		if err != nil {
 			return err
 		}
 
-		// Invalidate any approval and increment revision because reconciliation basis changed
-		_, err = s.repo.IncrementBatchRevision(ctx, tx, familyID, batchID)
-		if err != nil {
+		if err := s.repo.InsertReconciliationOverride(ctx, tx, &override); err != nil {
 			return err
 		}
 
@@ -840,7 +856,9 @@ func (s *Service) CreateReconciliationOverride(
 	return nil
 }
 
-// ResolveStagedTransaction updates the resolution action for an individual staged row.
+// ResolveStagedTransaction updates the resolution action for an individual staged row in system/unattributed
+// context (leaving audit actor NULL rather than spoofing a user). Uses canonical parent->child lock ordering
+// (statement_import_batches before staged_bank_transactions) to prevent AB-BA deadlocks with downgrade archival.
 func (s *Service) ResolveStagedTransaction(
 	ctx context.Context,
 	familyID, stagedID uuid.UUID,
@@ -849,26 +867,111 @@ func (s *Service) ResolveStagedTransaction(
 	if familyID == uuid.Nil || stagedID == uuid.Nil {
 		return ErrTenantContextMismatch
 	}
-	switch action {
-	case ResolutionActionPending, ResolutionActionCommit, ResolutionActionSkipDuplicate, ResolutionActionSkipCancelled, ResolutionActionApplySettlement, ResolutionActionReleasePending:
-	default:
-		return fmt.Errorf("invalid resolution action: %s", action)
+	if err := validateResolutionAction(action); err != nil {
+		return err
 	}
 
 	return database.WithFamilyTx(ctx, s.pool, familyID, func(tx pgx.Tx) error {
-		row, err := s.repo.GetStagedTransactionByID(ctx, tx, familyID, stagedID)
-		if err != nil {
-			return err
-		}
-		if row.BookingStatus == "cancelled" && action == ResolutionActionCommit {
-			return ErrCannotCommitCancelled
-		}
-		if err := s.repo.UpdateStagedResolution(ctx, tx, familyID, stagedID, action); err != nil {
-			return err
-		}
-		_, err = s.repo.IncrementBatchRevision(ctx, tx, familyID, row.BatchID)
-		return err
+		return s.resolveStagedTransactionTx(ctx, tx, familyID, stagedID, action)
 	})
+}
+
+// ResolveStagedTransactionAsUser updates the resolution action for an individual staged row under an
+// authenticated family member's user context so audit triggers attribute the mutation to that member.
+func (s *Service) ResolveStagedTransactionAsUser(
+	ctx context.Context,
+	familyID, userID, stagedID uuid.UUID,
+	action string,
+) error {
+	if familyID == uuid.Nil || userID == uuid.Nil || stagedID == uuid.Nil {
+		return ErrTenantContextMismatch
+	}
+	if err := validateResolutionAction(action); err != nil {
+		return err
+	}
+
+	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		return s.resolveStagedTransactionTx(ctx, tx, familyID, stagedID, action)
+	})
+}
+
+func validateResolutionAction(action string) error {
+	switch action {
+	case ResolutionActionPending, ResolutionActionCommit, ResolutionActionSkipDuplicate, ResolutionActionSkipCancelled, ResolutionActionApplySettlement, ResolutionActionReleasePending:
+		return nil
+	default:
+		return fmt.Errorf("invalid resolution action: %s", action)
+	}
+}
+
+func (s *Service) resolveStagedTransactionTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, stagedID uuid.UUID,
+	action string,
+) error {
+	// 1. Read-only lookup of parent batch ID (ACCESS SHARE does not conflict with archival locks)
+	rowMeta, err := s.repo.GetStagedTransactionByID(ctx, tx, familyID, stagedID)
+	if err != nil {
+		return err
+	}
+
+	// 2. Lock parent batch FOR UPDATE first (canonical parent -> child lock order)
+	var batchStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM public.statement_import_batches
+		WHERE family_id = $1 AND id = $2
+		FOR UPDATE
+	`, familyID, rowMeta.BatchID).Scan(&batchStatus)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrBatchNotFound
+		}
+		return fmt.Errorf("failed to lock batch: %w", err)
+	}
+	if batchStatus == BatchStatusCommitted {
+		return ErrBatchAlreadyCommitted
+	}
+	if batchStatus == BatchStatusCancelled {
+		return fmt.Errorf("%w: cannot resolve row on cancelled batch", ErrInvalidBatchState)
+	}
+
+	// 3. Re-read staged row under batch lock and validate invariants
+	row, err := s.repo.GetStagedTransactionByID(ctx, tx, familyID, stagedID)
+	if err != nil {
+		return err
+	}
+	if row.BookingStatus == "cancelled" && action == ResolutionActionCommit {
+		return ErrCannotCommitCancelled
+	}
+	if (action == ResolutionActionApplySettlement || action == ResolutionActionReleasePending) && row.MatchedExistingTxID == nil {
+		return fmt.Errorf("cannot set resolution action %s: missing matched existing transaction ID", action)
+	}
+	if row.MatchedExistingTxID != nil && (action == ResolutionActionApplySettlement || action == ResolutionActionReleasePending) {
+		var countConflict int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*)
+			FROM public.staged_bank_transactions
+			WHERE family_id = $1 AND batch_id = $2 AND id != $3
+			  AND matched_existing_tx_id = $4
+			  AND resolution_action IN ('apply_settlement', 'release_pending')
+		`, familyID, row.BatchID, stagedID, *row.MatchedExistingTxID).Scan(&countConflict); err != nil {
+			return fmt.Errorf("failed to check duplicate settlement target: %w", err)
+		}
+		if countConflict > 0 {
+			return ErrDuplicateSettlementTarget
+		}
+	}
+
+	// 4. Increment parent batch revision / revoke prior approval FIRST (acquires ROW EXCLUSIVE on
+	//    statement_import_batches before staged_bank_transactions, preventing AB-BA deadlocks with
+	//    archive_staged_cancellation_decisions_for_downgrade and keeping audit trigger revisions accurate).
+	if _, err := s.repo.IncrementBatchRevision(ctx, tx, familyID, row.BatchID); err != nil {
+		return err
+	}
+
+	// 5. Update staged row resolution
+	return s.repo.UpdateStagedResolution(ctx, tx, familyID, stagedID, action)
 }
 
 // PromoteBatch atomically promotes approved staged transactions into the double-entry ledger.
@@ -983,16 +1086,18 @@ func (s *Service) PromoteBatch(
 		// 5. Promote Staged Rows
 		// Under the account FOR UPDATE lock and BEFORE inserting any row from this batch,
 		// eagerly snapshot pre-existing fingerprint matches for every distinct fingerprint
-		// in the batch. Eager snapshotting guarantees that an earlier explicit user override
-		// (e.g. confirmed_duplicate -> commit) cannot inflate the baseline and silently drop
-		// a subsequent approved new/commit row with the same fingerprint.
+		// in the batch. Pre-mark any existing transactions already accounted for at staging
+		// (matched_existing_tx_id) so explicit user overrides cannot inflate baselines or cause
+		// subsequent approved new/commit rows to be silently dropped.
 		preExistingFpMatches := make(map[string][]fingerprintMatchRow)
-		totalBatchFpCount := make(map[string]int)
+		claimedPreExistingIDs := make(map[uuid.UUID]bool)
 		for _, row := range stagedRows {
 			if row.BookingStatus == "cancelled" {
 				continue
 			}
-			totalBatchFpCount[row.ImportFingerprint]++
+			if row.MatchedExistingTxID != nil {
+				claimedPreExistingIDs[*row.MatchedExistingTxID] = true
+			}
 			if _, loaded := preExistingFpMatches[row.ImportFingerprint]; loaded {
 				continue
 			}
@@ -1046,13 +1151,7 @@ func (s *Service) PromoteBatch(
 			return nil
 		}
 
-		seenFpInBatch := make(map[string]int)
-
-		for _, row := range stagedRows {
-			if row.BookingStatus != "cancelled" {
-				seenFpInBatch[row.ImportFingerprint]++
-			}
-
+		for rowIdx, row := range stagedRows {
 			// Skip duplicate and skip cancelled rows
 			if row.ResolutionAction == ResolutionActionSkipDuplicate || row.ResolutionAction == ResolutionActionSkipCancelled {
 				result.TransactionsSkipped++
@@ -1078,6 +1177,7 @@ func (s *Service) PromoteBatch(
 							LIMIT 1
 						`, familyID, accountID, strings.TrimSpace(*row.SourceExternalID)).Scan(&matchedExtTxID)
 						if err == nil {
+							claimedPreExistingIDs[matchedExtTxID] = true
 							if err := markConcurrentlySkipped(row, matchedExtTxID, "concurrent_external_id_match"); err != nil {
 								return err
 							}
@@ -1087,15 +1187,32 @@ func (s *Service) PromoteBatch(
 						}
 					}
 
-					preMatches := preExistingFpMatches[row.ImportFingerprint]
-					occ := seenFpInBatch[row.ImportFingerprint]
-					if occ <= len(preMatches) {
-						unambiguous := (len(preMatches) == 1 && !preMatches[0].matchedManualAlias) ||
-							(len(preMatches) > 1 && isHomogeneousMultiplicity(preMatches) && totalBatchFpCount[row.ImportFingerprint] >= len(preMatches))
+					// Exclude already-claimed pre-existing transactions AND any transaction carrying a
+					// conflicting non-empty external_id (distinct bank IDs must never be silently dropped).
+					eligiblePreMatches := filterConflictingExternalIDs(
+						preExistingFpMatches[row.ImportFingerprint],
+						row.SourceExternalID,
+						claimedPreExistingIDs,
+					)
+					if len(eligiblePreMatches) > 0 {
+						remainingNewForFp := 0
+						for j := rowIdx; j < len(stagedRows); j++ {
+							rj := stagedRows[j]
+							if rj.BookingStatus != "cancelled" &&
+								rj.ResolutionAction == ResolutionActionCommit &&
+								rj.DuplicateStatus == DuplicateStatusNew &&
+								rj.ImportFingerprint == row.ImportFingerprint &&
+								!externalIDsConflict(rj.SourceExternalID, row.SourceExternalID) {
+								remainingNewForFp++
+							}
+						}
+						unambiguous := (len(eligiblePreMatches) == 1 && !eligiblePreMatches[0].matchedManualAlias) ||
+							(len(eligiblePreMatches) > 1 && isHomogeneousMultiplicity(eligiblePreMatches) && remainingNewForFp >= len(eligiblePreMatches))
 						if !unambiguous {
 							return fmt.Errorf("%w: concurrent ambiguous fingerprint match detected for row %d during promotion; re-review required", ErrUnresolvedStagedRows, row.RowIndex)
 						}
-						matchedID := preMatches[occ-1].id
+						matchedID := eligiblePreMatches[0].id
+						claimedPreExistingIDs[matchedID] = true
 						if err := markConcurrentlySkipped(row, matchedID, "concurrent_fingerprint_match"); err != nil {
 							return err
 						}
