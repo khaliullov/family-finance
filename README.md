@@ -92,9 +92,14 @@ This repository contains the complete **Phase 0, 0.5, 0.6, 0.7, 0.8 & 0.9** hard
 # 1. Provision cluster roles (run once as postgres superuser)
 psql -U postgres -f scripts/provision_roles.sql
 
-# 2. Apply migrations as family_admin
-migrate -path migrations/ -database "postgres://family_admin:admin_secret_placeholder@localhost:5432/family_finance?sslmode=disable" up
+# 2. Apply schema migrations as the designated migration runner role (postgres)
+migrate -path migrations/ -database "postgres://postgres:postgres@localhost:5432/family_finance?sslmode=disable" up
 ```
+
+**PostgreSQL Role Separation:**
+- **Migration runner / cluster admin (`postgres`)**: provisions cluster roles and applies schema migrations (`migrations/`).
+- **Operational maintenance role (`family_admin`)**: least-privilege schema owner (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`) with `USAGE` (not `CREATE`) on `public`. Intended for post-migration operational maintenance (such as acknowledged downgrade archival via `archive_staged_cancellation_decisions_for_downgrade` and audited `manual_alias` administration) under `FORCE ROW LEVEL SECURITY` — **not** for executing DDL migrations or serving API/worker traffic.
+- **Runtime roles (`family_app`, `family_worker`, and internal `*_definer`/`*_verifier` roles)**: strictly isolated by tenant `FORCE ROW LEVEL SECURITY` for API and background job execution.
 
 ### 2. Running the API Server
 ```bash

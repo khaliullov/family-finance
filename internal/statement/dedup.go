@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/text/unicode/norm"
 )
 
 // MerchantMatchClassification defines confidence levels for matching merchant evidence.
@@ -140,15 +142,68 @@ func TransliterateRussianToLatin(s string) string {
 	return sb.String()
 }
 
-// NormalizeForMatching converts text to lowercased, transliterated, normalized Latin string.
+// CanonicalizeUnicodeForMatching normalizes Unicode text deterministically at the canonical
+// tokenization/matching boundary:
+//  1. Composes to Unicode NFC so decomposed Cyrillic sequences (e.g. Е+U+0308 -> Ё, И+U+0306 -> Й)
+//     and decomposed Latin sequences (e.g. e+U+0301 -> é) unify cleanly.
+//  2. Lowercases the composed string.
+//  3. Preserves Cyrillic letters intact (retaining Cyrillic script semantics for ё, й, etc.)
+//     while folding accented Latin letters (é/è/ê/ë -> e, á/à/â/ä -> a, ñ -> n, ç -> c, etc.)
+//     to their base ASCII Latin letters via per-rune NFD decomposition + stripping unicode.Mn.
+//  4. Drops any stray combining marks (unicode.Mn) so combining marks never split tokens.
+func CanonicalizeUnicodeForMatching(text string) string {
+	composed := strings.ToLower(norm.NFC.String(text))
+	var sb strings.Builder
+	sb.Grow(len(composed))
+	for _, r := range composed {
+		// Preserve Cyrillic letters intact (e.g. 'ё', 'й') for accurate script detection & transliteration
+		if r >= 0x0400 && r <= 0x04FF {
+			sb.WriteRune(r)
+			continue
+		}
+		// Fold non-ASCII Latin letters (e.g. é, è, ê, ë, á, à, â, ä, í, ó, ú, ñ, ç, etc.) to base ASCII Latin
+		if r > 0x7F && unicode.Is(unicode.Latin, r) {
+			switch r {
+			case 'ß':
+				sb.WriteString("ss")
+			case 'ø':
+				sb.WriteByte('o')
+			case 'ł':
+				sb.WriteByte('l')
+			case 'æ':
+				sb.WriteString("ae")
+			case 'œ':
+				sb.WriteString("oe")
+			case 'đ':
+				sb.WriteByte('d')
+			default:
+				for _, dr := range norm.NFD.String(string(r)) {
+					if !unicode.Is(unicode.Mn, dr) {
+						sb.WriteRune(dr)
+					}
+				}
+			}
+			continue
+		}
+		// Skip orphan/non-spacing combining marks so they cannot split words into fragments
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+// NormalizeForMatching converts text to Unicode-canonicalized, lowercased, transliterated, normalized Latin string.
 func NormalizeForMatching(text string) string {
-	s := strings.ToLower(text)
+	s := CanonicalizeUnicodeForMatching(text)
 	s = TransliterateRussianToLatin(s)
 	s = strings.ReplaceAll(s, "x", "ks")
 	return s
 }
 
 // isTokenRune reports whether r is a Cyrillic letter, lowercase ASCII Latin letter, or ASCII digit.
+// Callers must pass runes from CanonicalizeUnicodeForMatching so NFC/NFD and Latin accents are unified.
 func isTokenRune(r rune) bool {
 	return (r >= 0x0400 && r <= 0x04FF) || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
 }
@@ -178,12 +233,13 @@ type significantTokenInfo struct {
 }
 
 // extractTokenInfos is the single canonical tokenizer for merchant matching.
-// It splits raw lowercased text on non-alphanumeric (Latin/Cyrillic/digit) boundaries,
-// transliterates and normalizes each token while preserving digits and leading zeros,
-// removes single-character noise (< 2 chars), and optionally filters stop/category words.
+// It canonicalizes Unicode (NFC Cyrillic composition + Latin diacritic folding),
+// splits on non-alphanumeric (Latin/Cyrillic/digit) boundaries, transliterates and normalizes
+// each token while preserving digits and leading zeros, removes single-character noise (< 2 chars),
+// and optionally filters stop/category words.
 func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo {
-	lower := strings.ToLower(text)
-	rawWords := strings.FieldsFunc(lower, func(r rune) bool {
+	canonical := CanonicalizeUnicodeForMatching(text)
+	rawWords := strings.FieldsFunc(canonical, func(r rune) bool {
 		return !isTokenRune(r)
 	})
 	seen := make(map[string]int)
@@ -264,12 +320,13 @@ func CleanMerchantName(name *string) string {
 	return strings.ToLower(strings.Join(strings.Fields(*name), " "))
 }
 
-// TokenizeMerchant splits text into meaningful lowercase tokens (filtering tiny punctuation and noise).
+// TokenizeMerchant splits text into meaningful Unicode-canonicalized lowercase tokens
+// (filtering tiny punctuation and single-character noise).
 func TokenizeMerchant(text string) map[string]struct{} {
+	canonical := CanonicalizeUnicodeForMatching(text)
 	tokens := make(map[string]struct{})
-	f := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == ',' || r == '.' || r == '-' || r == '_' ||
-			r == '/' || r == '\\' || r == '*' || r == '"' || r == '\'' || r == '«' || r == '»' || r == ':'
+	f := strings.FieldsFunc(canonical, func(r rune) bool {
+		return !isTokenRune(r)
 	})
 	for _, tok := range f {
 		if len(tok) >= 2 { // filter out single-char noise
@@ -572,8 +629,10 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 				return ev
 			}
 			ev.AutoSettleEligible = true
-			if (len(stMerchantTokens) > 0 && len(candMerchantTokens) > 0 && stCleanM == candCleanM) ||
-				(len(stDescTokens) > 0 && len(candDescTokens) > 0 && stCleanD == candCleanD) {
+			if (len(stMerchantTokens) > 0 && len(candMerchantTokens) > 0 &&
+				CanonicalizeUnicodeForMatching(stCleanM) == CanonicalizeUnicodeForMatching(candCleanM)) ||
+				(len(stDescTokens) > 0 && len(candDescTokens) > 0 &&
+					CanonicalizeUnicodeForMatching(stCleanD) == CanonicalizeUnicodeForMatching(candCleanD)) {
 				ev.Classification = MerchantExactMatch
 				return ev
 			}
@@ -1065,24 +1124,35 @@ func MatchStagedRows(
 			extID := strings.TrimSpace(*r.SourceExternalID)
 			var existingID uuid.UUID
 			var existingStatus string
+			var existingFp string
 			err := tx.QueryRow(ctx, `
-				SELECT id, booking_status FROM public.bank_transactions
+				SELECT id, booking_status, fingerprint_hash
+				FROM public.bank_transactions
 				WHERE family_id = $1 AND account_id = $2 AND external_id = $3
 				LIMIT 1
-			`, familyID, accountID, extID).Scan(&existingID, &existingStatus)
+			`, familyID, accountID, extID).Scan(&existingID, &existingStatus, &existingFp)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, fmt.Errorf("failed to query external_id match for row %d: %w", r.RowIndex, err)
 			}
 			if err == nil {
-				if existingStatus == "posted" {
+				switch existingStatus {
+				case "posted":
 					claimedExistingIDs[existingID] = true
 					st.DuplicateStatus = DuplicateStatusConfirmed
 					st.ResolutionAction = ResolutionActionSkipDuplicate
 					st.MatchedExistingTxID = &existingID
 					staged[i] = st
 					continue
-				} else if existingStatus == "pending" {
+				case "pending":
 					if st.BookingStatus == "posted" {
+						// Never permit two incoming rows in the same batch to claim the same pending settlement target.
+						if claimedExistingIDs[existingID] {
+							st.DuplicateStatus = DuplicateStatusPotential
+							st.ResolutionAction = ResolutionActionPending
+							st.MatchedExistingTxID = nil
+							staged[i] = st
+							continue
+						}
 						st.DuplicateStatus = DuplicateStatusSettlementUpdate
 						st.ResolutionAction = ResolutionActionApplySettlement
 						st.MatchedExistingTxID = &existingID
@@ -1090,14 +1160,38 @@ func MatchStagedRows(
 						staged[i] = st
 						continue
 					} else if st.BookingStatus == "cancelled" {
+						if claimedExistingIDs[existingID] {
+							st.DuplicateStatus = DuplicateStatusPotential
+							st.ResolutionAction = ResolutionActionPending
+							st.MatchedExistingTxID = nil
+							staged[i] = st
+							continue
+						}
 						st.DuplicateStatus = DuplicateStatusCancellationUpdate
 						st.ResolutionAction = ResolutionActionReleasePending
 						st.MatchedExistingTxID = &existingID
 						claimedExistingIDs[existingID] = true
 						staged[i] = st
 						continue
+					} else if st.BookingStatus == "pending" {
+						// Pending-to-pending with matching external_id:
+						// - Unclaimed + identical fingerprint -> confirmed duplicate hold re-import (skip_duplicate).
+						// - Changed fingerprint (modified pending hold details) or already claimed -> manual review (fail closed).
+						if !claimedExistingIDs[existingID] && existingFp == fp {
+							claimedExistingIDs[existingID] = true
+							st.DuplicateStatus = DuplicateStatusConfirmed
+							st.ResolutionAction = ResolutionActionSkipDuplicate
+							st.MatchedExistingTxID = &existingID
+							staged[i] = st
+							continue
+						}
+						st.DuplicateStatus = DuplicateStatusPotential
+						st.ResolutionAction = ResolutionActionPending
+						st.MatchedExistingTxID = nil
+						staged[i] = st
+						continue
 					}
-				} else if existingStatus == "cancelled" {
+				case "cancelled":
 					claimedExistingIDs[existingID] = true
 					st.DuplicateStatus = DuplicateStatusConfirmed
 					st.ResolutionAction = ResolutionActionSkipCancelled
