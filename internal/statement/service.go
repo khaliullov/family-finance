@@ -981,7 +981,14 @@ func (s *Service) PromoteBatch(
 		}
 
 		// 5. Promote Staged Rows
+		// Under the account FOR UPDATE lock, snapshot pre-existing fingerprint multiplicity so
+		// concurrent imports of the same statement cannot double-commit identical rows.
+		preExistingFpCount := make(map[string]int)
+		seenFpInBatch := make(map[string]int)
+
 		for _, row := range stagedRows {
+			seenFpInBatch[row.ImportFingerprint]++
+
 			// Skip duplicate and skip cancelled rows
 			if row.ResolutionAction == ResolutionActionSkipDuplicate || row.ResolutionAction == ResolutionActionSkipCancelled {
 				result.TransactionsSkipped++
@@ -996,6 +1003,54 @@ func (s *Service) PromoteBatch(
 
 			switch row.ResolutionAction {
 			case ResolutionActionCommit:
+				// Revalidate deduplication under account FOR UPDATE lock for auto-staged 'new' rows
+				// (explicit user overrides of 'potential_duplicate' -> 'commit' are honored).
+				if row.DuplicateStatus == DuplicateStatusNew {
+					if row.SourceExternalID != nil && strings.TrimSpace(*row.SourceExternalID) != "" {
+						var extExists bool
+						err = tx.QueryRow(ctx, `
+							SELECT EXISTS (
+								SELECT 1 FROM public.bank_transactions
+								WHERE family_id = $1 AND account_id = $2 AND external_id = $3
+							)
+						`, familyID, accountID, strings.TrimSpace(*row.SourceExternalID)).Scan(&extExists)
+						if err != nil {
+							return fmt.Errorf("failed to revalidate external_id for row %d: %w", row.RowIndex, err)
+						}
+						if extExists {
+							result.TransactionsSkipped++
+							continue
+						}
+					}
+
+					if _, loaded := preExistingFpCount[row.ImportFingerprint]; !loaded {
+						var legacyPendingFp string
+						if row.BookingStatus == "posted" {
+							legacyPendingFp = ComputeImportFingerprint(
+								accountID,
+								"pending",
+								nil,
+								row.TransactionTime,
+								row.AccountAmountMinor,
+								row.AccountCurrency,
+								row.RawDescription,
+							)
+						}
+						existingMatches, err := queryFingerprintMatches(
+							ctx, tx, familyID, accountID, row.ImportFingerprint, row.BookingStatus, legacyPendingFp, row.AccountAmountMinor,
+						)
+						if err != nil {
+							return fmt.Errorf("failed to revalidate fingerprint multiplicity for row %d: %w", row.RowIndex, err)
+						}
+						preExistingFpCount[row.ImportFingerprint] = len(existingMatches)
+					}
+
+					if seenFpInBatch[row.ImportFingerprint] <= preExistingFpCount[row.ImportFingerprint] {
+						result.TransactionsSkipped++
+						continue
+					}
+				}
+
 				newTxID := uuid.New()
 				var postedTime *time.Time
 				if row.BookingStatus == "posted" {
@@ -1019,24 +1074,24 @@ func (s *Service) PromoteBatch(
 				}
 				txSeq := dbMaxSeq + 1
 
-				// Insert bank_transactions
+				// Insert bank_transactions (including immutable card_mask evidence)
 				_, err = tx.Exec(ctx, `
 					INSERT INTO public.bank_transactions (
 						id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence,
 						amount_minor, currency, account_amount_minor, account_currency,
 						booking_status, operation_type, transaction_time, posted_time,
-						merchant_name, raw_description, mcc, bank_category
+						merchant_name, raw_description, mcc, bank_category, card_mask
 					) VALUES (
 						$1, $2, $3, $4, $5, $6,
 						$7, $8, $9, $10,
 						$11, $12, $13, $14,
-						$15, $16, $17, $18
+						$15, $16, $17, $18, $19
 					)
 				`,
 					newTxID, familyID, accountID, row.SourceExternalID, row.ImportFingerprint, txSeq,
 					row.AmountMinor, row.Currency, row.AccountAmountMinor, row.AccountCurrency,
 					row.BookingStatus, row.OperationType, row.TransactionTime, postedTime,
-					row.MerchantName, row.RawDescription, row.MCC, row.BankCategory,
+					row.MerchantName, row.RawDescription, row.MCC, row.BankCategory, row.CardMask,
 				)
 				if err != nil {
 					return fmt.Errorf("failed to commit bank_transaction for row %d: %w", row.RowIndex, err)

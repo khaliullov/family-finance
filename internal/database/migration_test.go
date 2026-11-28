@@ -18,13 +18,52 @@ import (
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, getPGConnString())
-	if err == nil {
-		_, _ = conn.Exec(ctx, "UPDATE schema_migrations SET dirty = false WHERE dirty = true;")
-		_, _ = conn.Exec(ctx, "DROP TRIGGER IF EXISTS trg_bank_tx_insert_lifecycle ON public.bank_transactions; DROP FUNCTION IF EXISTS trg_enforce_bank_tx_insert_lifecycle();")
-		conn.Close(ctx)
+	host := os.Getenv("PGHOST")
+	if host == "" {
+		host = "localhost"
 	}
-	os.Exit(m.Run())
+	port := os.Getenv("PGPORT")
+	if port == "" {
+		port = "5432"
+	}
+	user := os.Getenv("PGUSER")
+	if user == "" {
+		user = "postgres"
+	}
+	password := os.Getenv("PGPASSWORD")
+	if password == "" {
+		password = "postgres"
+	}
+
+	// Run the internal/database migration & schema suite inside a dedicated isolated test database
+	// so destructive Up/Down migration tests never touch or reset a developer/shared database.
+	adminConnStr := fmt.Sprintf("postgres://%s:%s@%s:%s/postgres?sslmode=disable", user, password, host, port)
+	isolatedDB := "ff_mig_suite_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	createdIsolated := false
+
+	if adminConn, err := pgx.Connect(ctx, adminConnStr); err == nil {
+		if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", isolatedDB)); err == nil {
+			createdIsolated = true
+			_ = os.Setenv("PGDATABASE", isolatedDB)
+		}
+		adminConn.Close(ctx)
+	}
+
+	code := m.Run()
+
+	if createdIsolated {
+		if adminConn, err := pgx.Connect(ctx, adminConnStr); err == nil {
+			_, _ = adminConn.Exec(ctx, fmt.Sprintf(`
+				SELECT pg_terminate_backend(pid)
+				FROM pg_stat_activity
+				WHERE datname = '%s' AND pid <> pg_backend_pid()
+			`, isolatedDB))
+			_, _ = adminConn.Exec(ctx, fmt.Sprintf("DROP DATABASE IF EXISTS %s", isolatedDB))
+			adminConn.Close(ctx)
+		}
+	}
+
+	os.Exit(code)
 }
 
 func getTestDatabaseURL() string {
@@ -99,8 +138,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 17 || dirty {
-		t.Fatalf("expected version 17 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 18 || dirty {
+		t.Fatalf("expected version 18 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -195,8 +234,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 17 || dirty {
-		t.Fatalf("expected version 17 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 18 || dirty {
+		t.Fatalf("expected version 18 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -2150,4 +2189,525 @@ func TestMigration000017_AliasesAndFailClosedSafety(t *testing.T) {
 
 	// Clean up fixture
 	_, _ = pool.Exec(ctx, "DELETE FROM public.families WHERE id = $1", familyID)
+}
+
+// createIsolatedMigrationTestDB creates a fresh temporary PostgreSQL database for isolated migration testing
+// and drops it automatically on test cleanup without modifying any developer or shared database.
+func createIsolatedMigrationTestDB(t *testing.T) (dbName string, migrateURL string, pgConnStr string, appConnStr string) {
+	t.Helper()
+	ctx := context.Background()
+
+	host := os.Getenv("PGHOST")
+	if host == "" {
+		host = "localhost"
+	}
+	port := os.Getenv("PGPORT")
+	if port == "" {
+		port = "5432"
+	}
+	user := os.Getenv("PGUSER")
+	if user == "" {
+		user = "postgres"
+	}
+	password := os.Getenv("PGPASSWORD")
+	if password == "" {
+		password = "postgres"
+	}
+
+	adminConnStr := fmt.Sprintf("postgres://%s:%s@%s:%s/postgres?sslmode=disable", user, password, host, port)
+	adminConn, err := pgx.Connect(ctx, adminConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect to postgres admin db: %v", err)
+	}
+
+	dbName = "ff_iso_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", dbName)); err != nil {
+		adminConn.Close(ctx)
+		t.Fatalf("failed to create isolated test database %s: %v", dbName, err)
+	}
+	adminConn.Close(ctx)
+
+	t.Cleanup(func() {
+		c, err := pgx.Connect(context.Background(), adminConnStr)
+		if err != nil {
+			return
+		}
+		defer c.Close(context.Background())
+		_, _ = c.Exec(context.Background(), fmt.Sprintf(`
+			SELECT pg_terminate_backend(pid)
+			FROM pg_stat_activity
+			WHERE datname = '%s' AND pid <> pg_backend_pid()
+		`, dbName))
+		_, _ = c.Exec(context.Background(), fmt.Sprintf("DROP DATABASE IF EXISTS %s", dbName))
+	})
+
+	migrateURL = fmt.Sprintf("pgx5://%s:%s@%s:%s/%s?sslmode=disable", user, password, host, port, dbName)
+	pgConnStr = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", user, password, host, port, dbName)
+	appConnStr = fmt.Sprintf("postgres://family_app:app_secret_placeholder@%s:%s/%s?sslmode=disable", host, port, dbName)
+	return dbName, migrateURL, pgConnStr, appConnStr
+}
+
+// -----------------------------------------------------------------------------
+// Stage 6B.7 / FINDING-6B6-002: Account-Consistent Composite FK on bank_transaction_fingerprint_aliases
+// Verifies:
+// - PostgreSQL catalog definition of 3-column FK (family_id, account_id, bank_transaction_id) -> bank_transactions(family_id, account_id, id)
+// - Forced RLS and role grants preserved
+// - Direct SQL inserts under family_app & superuser:
+//  1. Correct family and correct account -> SUCCEEDS
+//  2. Same family but wrong account -> FAILS at DB constraint level (SQLSTATE 23503)
+//  3. Wrong family -> FAILS at DB constraint/RLS level
+//  4. Nonexistent transaction -> FAILS at DB constraint level
+//  5. Duplicate alias -> FAILS at DB unique constraint (SQLSTATE 23505)
+//  6. Alias deletion when its transaction is deleted -> cascades cleanly (ON DELETE CASCADE)
+//
+// - Migration 000018 UP fails closed if corrupted cross-account alias data exists prior to migration
+// -----------------------------------------------------------------------------
+func TestMigration000018_AccountConsistentAliasFK(t *testing.T) {
+	ctx := context.Background()
+	_, migrateURL, pgConnStr, appConnStr := createIsolatedMigrationTestDB(t)
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to get migrations directory: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, migrateURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	// 1. First test fail-closed diagnostic pre-check: migrate to v17, inject cross-account alias, attempt upgrade to v18
+	if err := m.Migrate(17); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to v17 failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect to isolated test db: %v", err)
+	}
+	defer pool.Close()
+
+	famA, userA, accA1, accA2 := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	famB, userB, accB1 := uuid.New(), uuid.New(), uuid.New()
+	txA1, txB1 := uuid.New(), uuid.New()
+
+	// Seed Family A (with 2 accounts) and Family B (with 1 account), including matching accounting entries
+	seedTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin seed tx: %v", err)
+	}
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO public.families (id, name) VALUES ($1, 'Fam A')`, []any{famA}},
+		{`INSERT INTO public.users (id, email, password_hash, first_name) VALUES ($1, $2, 'h', 'UA')`, []any{userA, "ua_" + famA.String() + "@test.local"}},
+		{`INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, []any{famA, userA}},
+		{`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency, current_balance_minor) VALUES ($1, $2, $3, 'Acc A1', 'checking', 'RUB', 0)`, []any{accA1, famA, userA}},
+		{`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency, current_balance_minor) VALUES ($1, $2, $3, 'Acc A2', 'checking', 'RUB', 0)`, []any{accA2, famA, userA}},
+		{`INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time) VALUES ($1, $2, $3, -1000, 'RUB', -1000, 'RUB', 'Tx A1', repeat('1', 64), NOW())`, []any{txA1, famA, accA1}},
+		{`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES ($1, $2, $3, $4, -1000, 'RUB', 'expense', $5, 'household', NOW(), FALSE, FALSE)`, []any{uuid.New(), famA, txA1, accA1, userA}},
+
+		{`INSERT INTO public.families (id, name) VALUES ($1, 'Fam B')`, []any{famB}},
+		{`INSERT INTO public.users (id, email, password_hash, first_name) VALUES ($1, $2, 'h', 'UB')`, []any{userB, "ub_" + famB.String() + "@test.local"}},
+		{`INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, []any{famB, userB}},
+		{`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency, current_balance_minor) VALUES ($1, $2, $3, 'Acc B1', 'checking', 'RUB', 0)`, []any{accB1, famB, userB}},
+		{`INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time) VALUES ($1, $2, $3, -2000, 'RUB', -2000, 'RUB', 'Tx B1', repeat('2', 64), NOW())`, []any{txB1, famB, accB1}},
+		{`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES ($1, $2, $3, $4, -2000, 'RUB', 'expense', $5, 'household', NOW(), FALSE, FALSE)`, []any{uuid.New(), famB, txB1, accB1, userB}},
+	} {
+		if _, err := seedTx.Exec(ctx, stmt.sql, stmt.args...); err != nil {
+			_ = seedTx.Rollback(ctx)
+			t.Fatalf("seed failed (%s): %v", stmt.sql, err)
+		}
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+
+	// Inject corrupted cross-account alias at v17 (permitted under v17's incomplete 2-column FK)
+	corruptAliasID := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.bank_transaction_fingerprint_aliases (id, family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+		VALUES ($1, $2, $3, $4, repeat('a', 64), 'manual_alias')
+	`, corruptAliasID, famA, accA2, txA1); err != nil {
+		t.Fatalf("expected v17 to allow cross-account alias for pre-check test, got: %v", err)
+	}
+
+	// Attempting upgrade to v18 MUST fail closed without silently deleting or reassigning corrupted row
+	if err := m.Migrate(18); err == nil {
+		t.Fatalf("expected migration 000018 UP to fail closed when corrupted cross-account alias exists")
+	} else {
+		t.Logf("Migration 000018 UP correctly failed closed on existing cross-account alias: %v", err)
+	}
+
+	// Verify corrupted row was NOT silently deleted
+	var stillExists bool
+	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM public.bank_transaction_fingerprint_aliases WHERE id = $1)", corruptAliasID).Scan(&stillExists); err != nil || !stillExists {
+		t.Fatalf("expected corrupted row to remain untouched after failed migration, exists=%v err=%v", stillExists, err)
+	}
+
+	// Operator manually remediates corrupted row and clears dirty version to 17
+	if _, err := pool.Exec(ctx, "DELETE FROM public.bank_transaction_fingerprint_aliases WHERE id = $1", corruptAliasID); err != nil {
+		t.Fatalf("failed operator cleanup: %v", err)
+	}
+	if err := m.Force(17); err != nil {
+		t.Fatalf("force v17 failed: %v", err)
+	}
+
+	// 2. Now upgrade to v18 succeeds cleanly
+	if err := m.Migrate(18); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to v18 failed: %v", err)
+	}
+
+	// 3. Inspect PostgreSQL catalog definition of fk_bt_fingerprint_aliases_tx
+	var fkDef string
+	err = pool.QueryRow(ctx, `
+		SELECT pg_get_constraintdef(oid)
+		FROM pg_constraint
+		WHERE conname = 'fk_bt_fingerprint_aliases_tx'
+		  AND conrelid = 'public.bank_transaction_fingerprint_aliases'::regclass
+	`).Scan(&fkDef)
+	if err != nil {
+		t.Fatalf("failed to read FK definition from pg_constraint: %v", err)
+	}
+	t.Logf("Actual PostgreSQL FK definition: %s", fkDef)
+	if !strings.Contains(fkDef, "FOREIGN KEY (family_id, account_id, bank_transaction_id) REFERENCES bank_transactions(family_id, account_id, id) ON DELETE CASCADE") {
+		t.Fatalf("unexpected FK definition: %s", fkDef)
+	}
+
+	// Verify Forced RLS and role grants remain intact
+	var rlsEnabled, rlsForced bool
+	err = pool.QueryRow(ctx, `
+		SELECT c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'bank_transaction_fingerprint_aliases'
+	`).Scan(&rlsEnabled, &rlsForced)
+	if err != nil || !rlsEnabled || !rlsForced {
+		t.Fatalf("expected RLS enabled & forced on bank_transaction_fingerprint_aliases, got enabled=%v forced=%v err=%v", rlsEnabled, rlsForced, err)
+	}
+
+	var appGrantCount int
+	err = pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.role_table_grants
+		WHERE table_schema = 'public'
+		  AND table_name = 'bank_transaction_fingerprint_aliases'
+		  AND grantee = 'family_app'
+		  AND privilege_type IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
+	`).Scan(&appGrantCount)
+	if err != nil || appGrantCount != 4 {
+		t.Fatalf("expected 4 grants (SELECT/INSERT/UPDATE/DELETE) for family_app, got %d, err=%v", appGrantCount, err)
+	}
+
+	// 4. Direct SQL tests executed under family_app with valid family context
+	appPool, err := pgxpool.New(ctx, appConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect as family_app: %v", err)
+	}
+	defer appPool.Close()
+
+	// 4a. Correct family and correct account -> SUCCEEDS
+	err = WithFamilyUserTx(ctx, appPool, famA, userA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('b', 64), 'settled_posted')
+		`, famA, accA1, txA1)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("valid alias insert under family_app failed: %v", err)
+	}
+
+	// 4b. Same family but WRONG account -> MUST FAIL at DB constraint level (fk_bt_fingerprint_aliases_tx)
+	err = WithFamilyUserTx(ctx, appPool, famA, userA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('c', 64), 'settled_posted')
+		`, famA, accA2, txA1)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "fk_bt_fingerprint_aliases_tx") {
+		t.Fatalf("expected cross-account alias insert to fail on fk_bt_fingerprint_aliases_tx, got: %v", err)
+	}
+	t.Logf("Cross-account alias insert under family_app correctly rejected: %v", err)
+
+	// 4c. Wrong family (family A referencing family B's transaction) -> MUST FAIL
+	err = WithFamilyUserTx(ctx, appPool, famA, userA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('d', 64), 'settled_posted')
+		`, famA, accA1, txB1)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("expected wrong-family alias insert to fail, but succeeded")
+	}
+	t.Logf("Wrong-family alias insert under family_app correctly rejected: %v", err)
+
+	// 4d. Nonexistent transaction -> MUST FAIL
+	err = WithFamilyUserTx(ctx, appPool, famA, userA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('e', 64), 'settled_posted')
+		`, famA, accA1, uuid.New())
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "fk_bt_fingerprint_aliases_tx") {
+		t.Fatalf("expected nonexistent transaction alias insert to fail on fk_bt_fingerprint_aliases_tx, got: %v", err)
+	}
+
+	// 4e. Duplicate alias -> MUST FAIL on uq_bt_fingerprint_aliases
+	err = WithFamilyUserTx(ctx, appPool, famA, userA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('b', 64), 'settled_posted')
+		`, famA, accA1, txA1)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "uq_bt_fingerprint_aliases") {
+		t.Fatalf("expected duplicate alias insert to fail on uq_bt_fingerprint_aliases, got: %v", err)
+	}
+
+	// 4f. Alias deletion when its transaction is deleted (ON DELETE CASCADE)
+	if _, err := pool.Exec(ctx, "DELETE FROM public.bank_transactions WHERE id = $1", txA1); err != nil {
+		t.Fatalf("superuser delete of bank_transaction failed: %v", err)
+	}
+	var remainingAliases int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM public.bank_transaction_fingerprint_aliases WHERE bank_transaction_id = $1", txA1).Scan(&remainingAliases); err != nil || remainingAliases != 0 {
+		t.Fatalf("expected 0 remaining aliases after transaction deletion cascade, got %d, err=%v", remainingAliases, err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Stage 6B.7 / FINDING-6B6-003: Historical User Decision Preservation During Downgrade
+// Verifies in an isolated test database:
+//   - Active batch with release_pending -> downgrade blocked, schema & data unchanged
+//   - Active batch with cancellation_update -> downgrade blocked, schema & data unchanged
+//   - Committed batch with release_pending & cancellation_update -> downgrade blocked, schema & data unchanged
+//   - Cancelled batch with release_pending & cancellation_update -> downgrade blocked, schema & data unchanged
+//   - Upgrade/recovery after blocked downgrade works cleanly
+//   - Explicit admin-only archive_staged_cancellation_decisions_for_downgrade requires exact acknowledgement,
+//     refuses active batches, durably records original decisions in append-only audit_logs
+//   - Subsequent downgrade 18 -> 17 -> 16 -> 15 preserves recoverability in audit_logs
+//   - Repeated upgrade/downgrade cycles (15 -> 16 -> 17 -> 18 -> 17 -> 16 -> 15 -> 18) preserve schema & audit logs
+//
+// -----------------------------------------------------------------------------
+func TestMigration000018_HistoricalDecisionDowngradeSafety(t *testing.T) {
+	ctx := context.Background()
+	_, migrateURL, pgConnStr, appConnStr := createIsolatedMigrationTestDB(t)
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to get migrations directory: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, migrateURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	if err := m.Migrate(18); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("initial migrate to v18 failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect to isolated db: %v", err)
+	}
+	defer pool.Close()
+
+	// Seed tenant
+	famID, userID, accID, docID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO public.families (id, name) VALUES ($1, 'Downgrade Safety Fam')`, []any{famID}},
+		{`INSERT INTO public.users (id, email, password_hash, first_name) VALUES ($1, $2, 'h', 'DSUser')`, []any{userID, "ds_" + famID.String() + "@test.local"}},
+		{`INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, []any{famID, userID}},
+		{`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency, current_balance_minor) VALUES ($1, $2, $3, 'Checking', 'checking', 'RUB', 100000)`, []any{accID, famID, userID}},
+		{`INSERT INTO public.statement_documents (id, family_id, uploaded_by_user_id, original_filename, file_size_bytes, content_hash, mime_type, encrypted_content) VALUES ($1, $2, $3, 'ds.csv', 100, repeat('a', 64), 'text/csv', 'data')`, []any{docID, famID, userID}},
+	} {
+		if _, err := pool.Exec(ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("seed failed: %v", err)
+		}
+	}
+
+	insertBatchAndRow := func(batchStatus, dupStatus, resAction string) (uuid.UUID, uuid.UUID) {
+		bID := uuid.New()
+		rID := uuid.New()
+		// Insert batch as staged first (so staged row can be inserted), then transition to target status
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO public.statement_import_batches (id, family_id, account_id, document_id, source_format, parser_version, status, reconciliation_status)
+			VALUES ($1, $2, $3, $4, 'tbank_csv_v1', '1.0.0', 'staged', 'reconciled')
+		`, bID, famID, accID, docID); err != nil {
+			t.Fatalf("insert batch failed: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO public.staged_bank_transactions (
+				id, family_id, batch_id, account_id, row_index, transaction_time,
+				amount_minor, currency, account_amount_minor, account_currency,
+				booking_status, operation_type, raw_description, import_fingerprint,
+				duplicate_status, resolution_action
+			) VALUES (
+				$1, $2, $3, $4, 1, NOW(),
+				-1500, 'RUB', -1500, 'RUB',
+				'cancelled', 'purchase', 'Hold Cancel', $5,
+				$6, $7
+			)
+		`, rID, famID, bID, accID, strings.Repeat("b", 64), dupStatus, resAction); err != nil {
+			t.Fatalf("insert staged row failed: %v", err)
+		}
+		if batchStatus != "staged" {
+			if _, err := pool.Exec(ctx, `UPDATE public.statement_import_batches SET status = $1 WHERE id = $2`, batchStatus, bID); err != nil {
+				t.Fatalf("transition batch to %s failed: %v", batchStatus, err)
+			}
+		}
+		return bID, rID
+	}
+
+	assertDowngradeBlockedAndIntact := func(label string, rowID uuid.UUID, expectDup, expectRes string) {
+		t.Helper()
+		err := m.Migrate(17)
+		if err == nil {
+			t.Fatalf("[%s] expected downgrade 18->17 to FAIL CLOSED, but it succeeded!", label)
+		}
+		t.Logf("[%s] downgrade 18->17 correctly blocked: %v", label, err)
+
+		// Verify schema unchanged (3-column FK still intact) and row data completely unchanged
+		var fkDef string
+		if err := pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'fk_bt_fingerprint_aliases_tx'`).Scan(&fkDef); err != nil {
+			t.Fatalf("[%s] failed to inspect FK after blocked downgrade: %v", label, err)
+		}
+		if !strings.Contains(fkDef, "(family_id, account_id, bank_transaction_id)") {
+			t.Fatalf("[%s] schema was partially mutated despite failed downgrade: %s", label, fkDef)
+		}
+
+		var gotDup, gotRes string
+		if err := pool.QueryRow(ctx, `SELECT duplicate_status, resolution_action FROM public.staged_bank_transactions WHERE id = $1`, rowID).Scan(&gotDup, &gotRes); err != nil {
+			t.Fatalf("[%s] failed to query row after blocked downgrade: %v", label, err)
+		}
+		if gotDup != expectDup || gotRes != expectRes {
+			t.Fatalf("[%s] data mutated after blocked downgrade: got %s/%s want %s/%s", label, gotDup, gotRes, expectDup, expectRes)
+		}
+
+		// Recovery back to clean v18
+		if err := m.Force(18); err != nil {
+			t.Fatalf("[%s] force v18 failed: %v", label, err)
+		}
+		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
+			t.Fatalf("[%s] m.Up after blocked downgrade failed: %v", label, err)
+		}
+	}
+
+	// Case 1: Active batch containing release_pending
+	activeRelBatch, activeRelRow := insertBatchAndRow("staged", "new", "release_pending")
+	assertDowngradeBlockedAndIntact("active_release_pending", activeRelRow, "new", "release_pending")
+	_, _ = pool.Exec(ctx, "DELETE FROM public.statement_import_batches WHERE id = $1", activeRelBatch)
+
+	// Case 2: Active batch containing cancellation_update
+	activeCanBatch, activeCanRow := insertBatchAndRow("approved", "cancellation_update", "skip_cancelled")
+	assertDowngradeBlockedAndIntact("active_cancellation_update", activeCanRow, "cancellation_update", "skip_cancelled")
+	_, _ = pool.Exec(ctx, "DELETE FROM public.statement_import_batches WHERE id = $1", activeCanBatch)
+
+	// Case 3: Committed batch containing BOTH release_pending & cancellation_update
+	_, committedRow := insertBatchAndRow("committed", "cancellation_update", "release_pending")
+	assertDowngradeBlockedAndIntact("committed_batch_historical", committedRow, "cancellation_update", "release_pending")
+
+	// Case 4: Cancelled batch containing release_pending & cancellation_update
+	_, cancelledRow := insertBatchAndRow("cancelled", "cancellation_update", "release_pending")
+	assertDowngradeBlockedAndIntact("cancelled_batch_historical", cancelledRow, "cancellation_update", "release_pending")
+
+	// Verify automatic append-only audit preservation captured both rows on insert
+	var autoAuditCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM public.audit_logs
+		WHERE family_id = $1 AND entity_type = 'staged_bank_transaction'
+		  AND action = 'cancellation_decision_recorded'
+		  AND entity_id IN ($2, $3)
+	`, famID, committedRow, cancelledRow).Scan(&autoAuditCount); err != nil || autoAuditCount < 2 {
+		t.Fatalf("expected automatic audit_logs capture for both historical rows, got %d, err=%v", autoAuditCount, err)
+	}
+
+	// Case 5: Verify administrative archival procedure security & acknowledgement enforcement
+	appPool, err := pgxpool.New(ctx, appConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect as family_app: %v", err)
+	}
+	defer appPool.Close()
+
+	// Non-admin role (family_app) MUST NOT be allowed to execute archival procedure
+	err = WithFamilyUserTx(ctx, appPool, famID, userID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('I ACKNOWLEDGE PERMANENT REWRITE OF HISTORICAL STAGED CANCELLATION DECISIONS')`)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("SECURITY VIOLATION: family_app was permitted to execute archive_staged_cancellation_decisions_for_downgrade!")
+	}
+
+	// Wrong acknowledgement phrase MUST fail
+	if _, err := pool.Exec(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('wrong phrase')`); err == nil {
+		t.Fatalf("expected wrong operator acknowledgement phrase to fail")
+	}
+
+	// Active batch present MUST cause archival procedure to refuse
+	tempActiveBatch, _ := insertBatchAndRow("staged", "cancellation_update", "release_pending")
+	if _, err := pool.Exec(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('I ACKNOWLEDGE PERMANENT REWRITE OF HISTORICAL STAGED CANCELLATION DECISIONS')`); err == nil {
+		t.Fatalf("expected archival procedure to refuse while active batches have cancellation decisions")
+	}
+	_, _ = pool.Exec(ctx, "DELETE FROM public.statement_import_batches WHERE id = $1", tempActiveBatch)
+
+	// Explicit operator-acknowledged archival on historical committed/cancelled rows succeeds
+	var archivedCount int
+	err = pool.QueryRow(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('I ACKNOWLEDGE PERMANENT REWRITE OF HISTORICAL STAGED CANCELLATION DECISIONS')`).Scan(&archivedCount)
+	if err != nil || archivedCount != 2 {
+		t.Fatalf("expected archival of 2 historical rows, got count=%d err=%v", archivedCount, err)
+	}
+
+	// Case 6: Permitted downgrade sequence 18 -> 17 -> 16 -> 15
+	for _, targetVer := range []uint{17, 16, 15} {
+		if err := m.Migrate(targetVer); err != nil && err != migrate.ErrNoChange {
+			t.Fatalf("permitted downgrade to v%d failed: %v", targetVer, err)
+		}
+	}
+
+	// At v15, verify original user decisions remain 100% recoverable from append-only audit_logs!
+	var recoveredCount int
+	err = pool.QueryRow(ctx, `
+		SELECT count(*) FROM public.audit_logs
+		WHERE family_id = $1
+		  AND entity_type = 'staged_bank_transaction'
+		  AND action = 'downgrade_decision_archived'
+		  AND entity_id IN ($2, $3)
+		  AND old_values->>'resolution_action' = 'release_pending'
+		  AND old_values->>'duplicate_status' = 'cancellation_update'
+	`, famID, committedRow, cancelledRow).Scan(&recoveredCount)
+	if err != nil || recoveredCount != 2 {
+		t.Fatalf("expected both original decisions to be durably recoverable from audit_logs at v15, got %d, err=%v", recoveredCount, err)
+	}
+
+	// Case 7: Repeated upgrade/downgrade cycles (15 -> 16 -> 17 -> 18 -> 17 -> 16 -> 15 -> 18)
+	for _, targetVer := range []uint{16, 17, 18, 17, 16, 15, 18} {
+		if err := m.Migrate(targetVer); err != nil && err != migrate.ErrNoChange {
+			t.Fatalf("cycle migration to v%d failed: %v", targetVer, err)
+		}
+	}
+
+	// Verify version 18 clean and audit history completely preserved after cycles
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 18 || dirty {
+		t.Fatalf("expected clean version 18 after repeated cycles, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+	err = pool.QueryRow(ctx, `
+		SELECT count(*) FROM public.audit_logs
+		WHERE family_id = $1
+		  AND entity_type = 'staged_bank_transaction'
+		  AND action = 'downgrade_decision_archived'
+		  AND entity_id IN ($2, $3)
+	`, famID, committedRow, cancelledRow).Scan(&recoveredCount)
+	if err != nil || recoveredCount != 2 {
+		t.Fatalf("historical audit logs corrupted after repeated upgrade/downgrade cycles: got %d, err=%v", recoveredCount, err)
+	}
 }
