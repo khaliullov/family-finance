@@ -33,6 +33,7 @@ var merchantStopWords = map[string]struct{}{
 	// Channels & generic transaction words
 	"card": {}, "karta": {}, "kartoy": {}, "retail": {}, "pos": {}, "ecom": {}, "atm": {},
 	"cafe": {}, "kafe": {}, "shop": {}, "magazin": {}, "store": {}, "bar": {},
+	"restaurant": {}, "restoran": {}, "payment": {}, "purchase": {},
 	"pay": {}, "online": {}, "oplata": {}, "pokupka": {}, "sbp": {}, "bank": {}, "market": {},
 }
 
@@ -201,11 +202,59 @@ func hasLatin(s string) bool {
 	return false
 }
 
-// isCrossScript reports whether one string uses Cyrillic while the other uses Latin without Cyrillic.
-func isCrossScript(a, b string) bool {
-	aCyr, aLat := hasCyrillic(a), hasLatin(a)
-	bCyr, bLat := hasCyrillic(b), hasLatin(b)
-	return (aCyr && !bCyr && bLat) || (bCyr && !aCyr && aLat)
+// significantTokenInfo retains the normalized non-stop token alongside the raw scripts
+// observed on that token prior to transliteration. This allows cross-script phonetic
+// matching even when a description mixes boilerplate in one script with a merchant name
+// in another (e.g. "Оплата AUCHAN MOSCOW" vs "Ашан").
+type significantTokenInfo struct {
+	norm   string
+	hasCyr bool
+	hasLat bool
+}
+
+// ExtractSignificantTokenInfos splits raw text before transliteration, discards stop words
+// and single-character noise, and preserves per-token script metadata.
+func ExtractSignificantTokenInfos(text string) []significantTokenInfo {
+	lower := strings.ToLower(text)
+	rawWords := strings.FieldsFunc(lower, func(r rune) bool {
+		isCyr := r >= 0x0400 && r <= 0x04FF
+		isLat := r >= 'a' && r <= 'z'
+		isDig := r >= '0' && r <= '9'
+		return !isCyr && !isLat && !isDig
+	})
+	seen := make(map[string]int)
+	var infos []significantTokenInfo
+	for _, rw := range rawWords {
+		norm := NormalizeForMatching(rw)
+		var cleaned strings.Builder
+		cleaned.Grow(len(norm))
+		for _, r := range norm {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				cleaned.WriteRune(r)
+			}
+		}
+		tok := cleaned.String()
+		if len(tok) < 2 {
+			continue
+		}
+		if _, isStop := merchantStopWords[tok]; isStop {
+			continue
+		}
+		cyr := hasCyrillic(rw)
+		lat := hasLatin(rw)
+		if idx, exists := seen[tok]; exists {
+			infos[idx].hasCyr = infos[idx].hasCyr || cyr
+			infos[idx].hasLat = infos[idx].hasLat || lat
+			continue
+		}
+		seen[tok] = len(infos)
+		infos = append(infos, significantTokenInfo{
+			norm:   tok,
+			hasCyr: cyr,
+			hasLat: lat,
+		})
+	}
+	return infos
 }
 
 // phoneticSkeleton produces a deterministic phonetic skeleton for cross-script token comparison
@@ -292,16 +341,20 @@ func levenshteinDistance(a, b string) int {
 	return prev[lb]
 }
 
-// tokensPhoneticallyPlausible checks if any significant token pair across two cross-script sets
+// tokensPhoneticallyPlausible checks if any cross-script significant token pair
+// (one token containing Cyrillic and the other containing Latin prior to transliteration)
 // has a strong deterministic phonetic skeleton similarity (>= 65%, integer-only check).
-func tokensPhoneticallyPlausible(stTokens, candTokens map[string]struct{}) bool {
-	for t1 := range stTokens {
-		s1 := phoneticSkeleton(t1)
+func tokensPhoneticallyPlausible(stTokens, candTokens []significantTokenInfo) bool {
+	for _, t1 := range stTokens {
+		s1 := phoneticSkeleton(t1.norm)
 		if len(s1) < 3 {
 			continue
 		}
-		for t2 := range candTokens {
-			s2 := phoneticSkeleton(t2)
+		for _, t2 := range candTokens {
+			if !((t1.hasCyr && t2.hasLat) || (t2.hasCyr && t1.hasLat)) {
+				continue
+			}
+			s2 := phoneticSkeleton(t2.norm)
 			if len(s2) < 3 {
 				continue
 			}
@@ -345,30 +398,44 @@ func ClassifyMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 	stCleanD := CanonicalizeDescription(stRawDesc)
 	candCleanD := CanonicalizeDescription(candRawDesc)
 
-	// Extract significant tokens (excluding stop-words) up front so generic stop-word-only strings
-	// (such as "Bar" vs "Bar" or "Cafe" vs "Cafe") are never promoted to exact/normalized auto-matches.
-	stTokens := TokenizeSignificantMerchant(stCleanM + " " + stCleanD)
-	candTokens := TokenizeSignificantMerchant(candCleanM + " " + candCleanD)
+	// Extract significant tokens independently for merchant_name and raw_description so that a
+	// generic stop-word-only merchant_name (e.g. "Кафе", "ООО", "Bar", "Shop") can never trigger
+	// an exact or normalized match on its own when raw_description carries distinguishing tokens.
+	stMerchantTokens := TokenizeSignificantMerchant(stCleanM)
+	candMerchantTokens := TokenizeSignificantMerchant(candCleanM)
+	stDescTokens := TokenizeSignificantMerchant(stCleanD)
+	candDescTokens := TokenizeSignificantMerchant(candCleanD)
 
-	// 1. Exact string match on merchant or raw description (only when significant non-stop tokens exist)
+	stTokenInfos := ExtractSignificantTokenInfos(stCleanM + " " + stCleanD)
+	candTokenInfos := ExtractSignificantTokenInfos(candCleanM + " " + candCleanD)
+
+	stTokens := make(map[string]struct{}, len(stTokenInfos))
+	for _, info := range stTokenInfos {
+		stTokens[info.norm] = struct{}{}
+	}
+	candTokens := make(map[string]struct{}, len(candTokenInfos))
+	for _, info := range candTokenInfos {
+		candTokens[info.norm] = struct{}{}
+	}
+
+	// 1. Exact string match on merchant or raw description (only when the matched field itself
+	// contains at least one significant non-stop token on both sides).
 	if len(stTokens) > 0 && len(candTokens) > 0 {
-		if stCleanM != "" && candCleanM != "" && stCleanM == candCleanM {
+		if len(stMerchantTokens) > 0 && len(candMerchantTokens) > 0 && stCleanM == candCleanM {
 			return MerchantExactMatch
 		}
-		if stCleanD != "" && candCleanD != "" && stCleanD == candCleanD {
+		if len(stDescTokens) > 0 && len(candDescTokens) > 0 && stCleanD == candCleanD {
 			return MerchantExactMatch
 		}
 
-		// 2. Normalized full string match (transliterated & unified)
-		stNormM := NormalizeForMatching(stCleanM)
-		candNormM := NormalizeForMatching(candCleanM)
-		if stNormM != "" && candNormM != "" && stNormM == candNormM {
+		// 2. Normalized full string match (transliterated & unified), guarded by field-level significance
+		if len(stMerchantTokens) > 0 && len(candMerchantTokens) > 0 &&
+			NormalizeForMatching(stCleanM) == NormalizeForMatching(candCleanM) {
 			return MerchantNormalizedMatch
 		}
 
-		stNormD := NormalizeForMatching(stCleanD)
-		candNormD := NormalizeForMatching(candCleanD)
-		if stNormD != "" && candNormD != "" && stNormD == candNormD {
+		if len(stDescTokens) > 0 && len(candDescTokens) > 0 &&
+			NormalizeForMatching(stCleanD) == NormalizeForMatching(candCleanD) {
 			return MerchantNormalizedMatch
 		}
 
@@ -387,12 +454,10 @@ func ClassifyMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 			return MerchantProbableMatch
 		}
 
-		// 4. Cross-script translingual plausibility (e.g. "Ашан"/"Auchan", "Леруа Мерлен"/"Leroy Merlin").
-		// Absence of direct transliteration overlap across different scripts does not prove contradiction
-		// when phonetic skeletons are plausibly similar -> fail safely to MerchantAmbiguous (manual review).
-		stCombined := strings.TrimSpace(stCleanM + " " + stCleanD)
-		candCombined := strings.TrimSpace(candCleanM + " " + candCleanD)
-		if isCrossScript(stCombined, candCombined) && tokensPhoneticallyPlausible(stTokens, candTokens) {
+		// 4. Per-token cross-script translingual plausibility (e.g. "Ашан" vs "Оплата AUCHAN MOSCOW",
+		// "Леруа Мерлен" vs "LEROY MERLIN MOSCOW"). Evaluated on meaningful tokens so boilerplate
+		// words in one script cannot defeat cross-script detection -> fail safely to MerchantAmbiguous.
+		if tokensPhoneticallyPlausible(stTokenInfos, candTokenInfos) {
 			return MerchantAmbiguous
 		}
 
@@ -476,10 +541,116 @@ func ComputeImportFingerprint(
 	return hex.EncodeToString(hash[:])
 }
 
-type pendingCandidateInfo struct {
-	id            uuid.UUID
-	amount        int64
-	isExactAmount bool
+// SettlementDecision encodes the explicit fail-closed outcome for pending settlement
+// and cancellation candidate selection.
+type SettlementDecision int
+
+const (
+	SettlementDecisionNone         SettlementDecision = iota // No compatible pending candidates exist
+	SettlementDecisionAutoSettle                             // Unambiguous single pending candidate eligible for auto-link
+	SettlementDecisionManualReview                           // Ambiguous or competing candidates; requires explicit user review
+)
+
+// PendingMatchCandidate represents a non-contradictory pending transaction candidate evaluated
+// by SelectPendingSettlementCandidate / SelectPendingCancellationCandidate.
+type PendingMatchCandidate struct {
+	ID            uuid.UUID
+	AmountMinor   int64
+	IsExactAmount bool
+	Confidence    MerchantMatchClassification
+	CardAmbiguous bool
+}
+
+// SelectPendingSettlementCandidate applies an exhaustive, fail-closed decision matrix over
+// all non-contradictory pending candidates for an incoming posted transaction.
+//
+// Invariants:
+//   - 0 candidates -> SettlementDecisionNone
+//   - >1 candidates of ANY confidence combination (including 1 exact + 1 probable, 1 exact + 1 ambiguous,
+//     multiple exact, multiple probable, etc.) -> ALWAYS SettlementDecisionManualReview (nil ID).
+//     No fall-through from a higher confidence bucket to a lower confidence bucket is possible.
+//   - 1 candidate with CardAmbiguous (missing card mask on a multi-card account) -> SettlementDecisionManualReview.
+//   - 1 candidate with Confidence >= MerchantNormalizedMatch -> SettlementDecisionAutoSettle.
+//   - 1 candidate with Confidence == MerchantProbableMatch && IsExactAmount -> SettlementDecisionAutoSettle.
+//   - 1 candidate with Confidence == MerchantProbableMatch && !IsExactAmount -> SettlementDecisionManualReview.
+//   - 1 candidate with Confidence == MerchantAmbiguous -> SettlementDecisionManualReview.
+func SelectPendingSettlementCandidate(candidates []PendingMatchCandidate) (SettlementDecision, *uuid.UUID) {
+	if len(candidates) == 0 {
+		return SettlementDecisionNone, nil
+	}
+	if len(candidates) > 1 {
+		return SettlementDecisionManualReview, nil
+	}
+	cand := candidates[0]
+	if cand.CardAmbiguous {
+		return SettlementDecisionManualReview, nil
+	}
+	if cand.Confidence >= MerchantNormalizedMatch {
+		id := cand.ID
+		return SettlementDecisionAutoSettle, &id
+	}
+	if cand.Confidence == MerchantProbableMatch && cand.IsExactAmount {
+		id := cand.ID
+		return SettlementDecisionAutoSettle, &id
+	}
+	return SettlementDecisionManualReview, nil
+}
+
+// SelectPendingCancellationCandidate applies the same fail-closed decision matrix when matching
+// an incoming cancelled statement row against open pending authorization holds.
+func SelectPendingCancellationCandidate(candidates []PendingMatchCandidate) (SettlementDecision, *uuid.UUID) {
+	return SelectPendingSettlementCandidate(candidates)
+}
+
+// accountHasMultipleCards reports whether the account has >= 2 distinct active cards or
+// >= 2 distinct non-null card masks across registered cards, existing bank transactions,
+// or staged rows in the current batch. On multi-card accounts, a missing/NULL card mask
+// on one side cannot act as an unrestricted wildcard for auto-settlement.
+func accountHasMultipleCards(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID uuid.UUID,
+	batchRows []StagedRowDTO,
+) bool {
+	masks := make(map[string]struct{})
+	for _, r := range batchRows {
+		if m4 := normalizeCardMaskLast4(r.CardMask); m4 != "" {
+			masks[m4] = struct{}{}
+		}
+	}
+	if len(masks) >= 2 {
+		return true
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT mask4 FROM (
+			SELECT RIGHT(REGEXP_REPLACE(masked_pan, '[^0-9]', '', 'g'), 4) AS mask4
+			FROM public.cards
+			WHERE family_id = $1 AND account_id = $2 AND status <> 'CLOSED'
+			UNION
+			SELECT RIGHT(REGEXP_REPLACE(COALESCE(bt.card_mask, c.masked_pan), '[^0-9]', '', 'g'), 4) AS mask4
+			FROM public.bank_transactions bt
+			LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.id = bt.card_id
+			WHERE bt.family_id = $1 AND bt.account_id = $2
+			  AND COALESCE(bt.card_mask, c.masked_pan) IS NOT NULL
+		) m
+		WHERE length(mask4) = 4
+	`, familyID, accountID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var m4 string
+		if err := rows.Scan(&m4); err == nil && len(m4) == 4 {
+			masks[m4] = struct{}{}
+			if len(masks) >= 2 {
+				return true
+			}
+		}
+	}
+	return len(masks) >= 2
 }
 
 type fingerprintMatchRow struct {
@@ -536,9 +707,10 @@ func queryFingerprintMatches(
 		`, familyID, accountID, fp)
 	} else {
 		// incomingStatus == "posted"
-		// Match canonical posted fingerprint, lifecycle-valid posted/settled/manual aliases,
-		// OR strict pre-000017 legacy fallback ONLY when bt is posted, exact amount matches,
-		// AND no settled_posted alias exists on bt.
+		// Match canonical posted fingerprint, lifecycle-valid posted/settled aliases,
+		// posted-only manual_alias (a manual_alias on a pending tx must NEVER suppress
+		// incoming posted settlement), OR strict pre-000017 legacy fallback ONLY when bt
+		// is posted, exact amount matches, AND no settled_posted alias exists on bt.
 		rows, err = tx.Query(ctx, `
 			SELECT bt.id, bt.booking_status, bt.account_amount_minor, bt.raw_description, bt.transaction_time,
 			       (bt.fingerprint_hash = $3) AS matched_canonical,
@@ -549,6 +721,7 @@ func queryFingerprintMatches(
 			             AND fa_m.bank_transaction_id = bt.id
 			             AND fa_m.fingerprint_hash = $3
 			             AND fa_m.alias_type = 'manual_alias'
+			             AND bt.booking_status = 'posted'
 			       ) AS matched_manual_alias
 			FROM public.bank_transactions bt
 			WHERE bt.family_id = $1 AND bt.account_id = $2
@@ -560,7 +733,10 @@ func queryFingerprintMatches(
 			          AND fa.account_id = bt.account_id
 			          AND fa.bank_transaction_id = bt.id
 			          AND fa.fingerprint_hash = $3
-			          AND fa.alias_type IN ('initial_posted', 'settled_posted', 'manual_alias')
+			          AND (
+			              fa.alias_type IN ('initial_posted', 'settled_posted')
+			              OR (fa.alias_type = 'manual_alias' AND bt.booking_status = 'posted')
+			          )
 			    )
 			    OR (
 			        $4 != ''
@@ -666,6 +842,7 @@ func MatchStagedRows(
 
 	batchFpCount := make(map[string]int)
 	claimedExistingIDs := make(map[uuid.UUID]bool)
+	multiCardAccount := accountHasMultipleCards(ctx, tx, familyID, accountID, rows)
 
 	for i, r := range rows {
 		fp := rowFingerprints[i]
@@ -757,14 +934,8 @@ func MatchStagedRows(
 				ORDER BY ABS(EXTRACT(EPOCH FROM (bt.transaction_time - $4::TIMESTAMPTZ))) ASC
 			`, familyID, accountID, st.AccountCurrency, st.TransactionTime.UTC())
 			if err == nil {
-				type cancelCandWithConf struct {
-					id            uuid.UUID
-					amount        int64
-					isExactAmount bool
-					confidence    MerchantMatchClassification
-				}
 				stCard4 := normalizeCardMaskLast4(st.CardMask)
-				var cancelCandidates []cancelCandWithConf
+				var cancelCandidates []PendingMatchCandidate
 				for cRows.Next() {
 					var cid uuid.UUID
 					var cTime time.Time
@@ -788,56 +959,38 @@ func MatchStagedRows(
 					if st.Currency != "" && cCurrency != "" && strings.ToUpper(st.Currency) != strings.ToUpper(cCurrency) {
 						continue
 					}
-					// Card mask check
+					// Card mask check: different card masks never match; missing card mask on one side
+					// of a multi-card account forces manual review instead of unrestricted wildcarding.
 					candCard4 := normalizeCardMaskLast4(cCardMask)
 					if stCard4 != "" && candCard4 != "" && stCard4 != candCard4 {
 						continue
 					}
+					cardAmbiguous := multiCardAccount && ((stCard4 == "") != (candCard4 == ""))
+
 					conf := ClassifyMerchantMatch(st.MerchantName, st.RawDescription, cMerchant, cRawDesc)
 					if conf == MerchantContradictory {
 						continue
 					}
-					cancelCandidates = append(cancelCandidates, cancelCandWithConf{
-						id:            cid,
-						amount:        cAmount,
-						isExactAmount: (cAmount == st.AccountAmountMinor),
-						confidence:    conf,
+					cancelCandidates = append(cancelCandidates, PendingMatchCandidate{
+						ID:            cid,
+						AmountMinor:   cAmount,
+						IsExactAmount: (cAmount == st.AccountAmountMinor),
+						Confidence:    conf,
+						CardAmbiguous: cardAmbiguous,
 					})
 				}
 				cRows.Close()
 
-				if len(cancelCandidates) == 1 {
-					cand := cancelCandidates[0]
-					if cand.confidence >= MerchantProbableMatch {
-						claimedExistingIDs[cand.id] = true
-						st.DuplicateStatus = DuplicateStatusCancellationUpdate
-						st.ResolutionAction = ResolutionActionReleasePending
-						st.MatchedExistingTxID = &cand.id
-						staged[i] = st
-						continue
-					} else {
-						st.DuplicateStatus = DuplicateStatusPotential
-						st.ResolutionAction = ResolutionActionPending
-						st.MatchedExistingTxID = nil
-						staged[i] = st
-						continue
-					}
-				} else if len(cancelCandidates) > 1 {
-					var exactCancel []cancelCandWithConf
-					for _, c := range cancelCandidates {
-						if c.isExactAmount && c.confidence >= MerchantNormalizedMatch {
-							exactCancel = append(exactCancel, c)
-						}
-					}
-					if len(exactCancel) == 1 {
-						cand := exactCancel[0]
-						claimedExistingIDs[cand.id] = true
-						st.DuplicateStatus = DuplicateStatusCancellationUpdate
-						st.ResolutionAction = ResolutionActionReleasePending
-						st.MatchedExistingTxID = &cand.id
-						staged[i] = st
-						continue
-					}
+				decision, matchedID := SelectPendingCancellationCandidate(cancelCandidates)
+				switch decision {
+				case SettlementDecisionAutoSettle:
+					claimedExistingIDs[*matchedID] = true
+					st.DuplicateStatus = DuplicateStatusCancellationUpdate
+					st.ResolutionAction = ResolutionActionReleasePending
+					st.MatchedExistingTxID = matchedID
+					staged[i] = st
+					continue
+				case SettlementDecisionManualReview:
 					st.DuplicateStatus = DuplicateStatusPotential
 					st.ResolutionAction = ResolutionActionPending
 					st.MatchedExistingTxID = nil
@@ -877,6 +1030,14 @@ func MatchStagedRows(
 		dbFpCount := len(matchedTxs)
 		if occurrenceInBatch <= dbFpCount {
 			if dbFpCount == 1 {
+				// Manual aliases NEVER silently suppress an incoming transaction without explicit review.
+				if matchedTxs[0].matchedManualAlias {
+					st.DuplicateStatus = DuplicateStatusPotential
+					st.ResolutionAction = ResolutionActionPending
+					st.MatchedExistingTxID = nil
+					staged[i] = st
+					continue
+				}
 				// Unambiguous single existing transaction match
 				matchedID := matchedTxs[0].id
 				st.DuplicateStatus = DuplicateStatusConfirmed
@@ -928,14 +1089,8 @@ func MatchStagedRows(
 				ORDER BY ABS(EXTRACT(EPOCH FROM (bt.transaction_time - $4::TIMESTAMPTZ))) ASC
 			`, familyID, accountID, st.AccountCurrency, clearingTime)
 			if err == nil {
-				type candWithConf struct {
-					id            uuid.UUID
-					amount        int64
-					isExactAmount bool
-					confidence    MerchantMatchClassification
-				}
 				stCard4 := normalizeCardMaskLast4(st.CardMask)
-				var candidates []candWithConf
+				var candidates []PendingMatchCandidate
 				for pRows.Next() {
 					var cid uuid.UUID
 					var cTime time.Time
@@ -960,133 +1115,44 @@ func MatchStagedRows(
 					if st.Currency != "" && cCurrency != "" && strings.ToUpper(st.Currency) != strings.ToUpper(cCurrency) {
 						continue
 					}
-					// Card mask check: different card masks on the same account cannot auto-settle
+					// Card mask check: different card masks never auto-settle; missing card mask on one side
+					// of a multi-card account forces manual review instead of unrestricted wildcarding.
 					candCard4 := normalizeCardMaskLast4(cCardMask)
 					if stCard4 != "" && candCard4 != "" && stCard4 != candCard4 {
 						continue
 					}
+					cardAmbiguous := multiCardAccount && ((stCard4 == "") != (candCard4 == ""))
+
 					// Merchant compatibility check with classification
 					conf := ClassifyMerchantMatch(st.MerchantName, st.RawDescription, cMerchant, cRawDesc)
 					if conf == MerchantContradictory {
 						continue
 					}
-					candidates = append(candidates, candWithConf{
-						id:            cid,
-						amount:        cAmount,
-						isExactAmount: (cAmount == st.AccountAmountMinor),
-						confidence:    conf,
+					candidates = append(candidates, PendingMatchCandidate{
+						ID:            cid,
+						AmountMinor:   cAmount,
+						IsExactAmount: (cAmount == st.AccountAmountMinor),
+						Confidence:    conf,
+						CardAmbiguous: cardAmbiguous,
 					})
 				}
 				pRows.Close()
 
-				if len(candidates) > 0 {
-					var highConf []candWithConf
-					var probConf []candWithConf
-					var ambigConf []candWithConf
-					for _, c := range candidates {
-						switch {
-						case c.confidence >= MerchantNormalizedMatch:
-							highConf = append(highConf, c)
-						case c.confidence == MerchantProbableMatch:
-							probConf = append(probConf, c)
-						case c.confidence == MerchantAmbiguous:
-							ambigConf = append(ambigConf, c)
-						}
-					}
-
-					// Case 1: High confidence candidates exist
-					if len(highConf) == 1 && len(probConf) == 0 && len(ambigConf) == 0 {
-						cand := highConf[0]
-						claimedExistingIDs[cand.id] = true
-						st.DuplicateStatus = DuplicateStatusSettlementUpdate
-						st.ResolutionAction = ResolutionActionApplySettlement
-						st.MatchedExistingTxID = &cand.id
-						staged[i] = st
-						continue
-					} else if len(highConf) == 1 && len(probConf) == 0 {
-						// Single high-confidence candidate dominates lower-confidence ambiguous candidates
-						cand := highConf[0]
-						claimedExistingIDs[cand.id] = true
-						st.DuplicateStatus = DuplicateStatusSettlementUpdate
-						st.ResolutionAction = ResolutionActionApplySettlement
-						st.MatchedExistingTxID = &cand.id
-						staged[i] = st
-						continue
-					} else if len(highConf) > 1 {
-						// Multiple high confidence: auto-settle only if exactly one has exact amount
-						var exactHigh []candWithConf
-						for _, c := range highConf {
-							if c.isExactAmount {
-								exactHigh = append(exactHigh, c)
-							}
-						}
-						if len(exactHigh) == 1 {
-							cand := exactHigh[0]
-							claimedExistingIDs[cand.id] = true
-							st.DuplicateStatus = DuplicateStatusSettlementUpdate
-							st.ResolutionAction = ResolutionActionApplySettlement
-							st.MatchedExistingTxID = &cand.id
-							staged[i] = st
-							continue
-						}
-						// Multiple plausible candidates -> fail closed into manual review (never pick arbitrarily)
-						st.DuplicateStatus = DuplicateStatusPotential
-						st.ResolutionAction = ResolutionActionPending
-						st.MatchedExistingTxID = nil
-						staged[i] = st
-						continue
-					}
-
-					// Case 2: No high confidence, but probable candidates exist
-					if len(probConf) == 1 {
-						cand := probConf[0]
-						if cand.isExactAmount && len(ambigConf) == 0 {
-							// Exact amount with single probable merchant match -> auto settle
-							claimedExistingIDs[cand.id] = true
-							st.DuplicateStatus = DuplicateStatusSettlementUpdate
-							st.ResolutionAction = ResolutionActionApplySettlement
-							st.MatchedExistingTxID = &cand.id
-							staged[i] = st
-							continue
-						}
-						// Amount changed or competing ambiguous candidates -> flag for user review
-						st.DuplicateStatus = DuplicateStatusPotential
-						st.ResolutionAction = ResolutionActionPending
-						st.MatchedExistingTxID = nil
-						staged[i] = st
-						continue
-					} else if len(probConf) > 1 {
-						var exactProb []candWithConf
-						for _, c := range probConf {
-							if c.isExactAmount {
-								exactProb = append(exactProb, c)
-							}
-						}
-						if len(exactProb) == 1 && len(ambigConf) == 0 {
-							cand := exactProb[0]
-							claimedExistingIDs[cand.id] = true
-							st.DuplicateStatus = DuplicateStatusSettlementUpdate
-							st.ResolutionAction = ResolutionActionApplySettlement
-							st.MatchedExistingTxID = &cand.id
-							staged[i] = st
-							continue
-						}
-						st.DuplicateStatus = DuplicateStatusPotential
-						st.ResolutionAction = ResolutionActionPending
-						st.MatchedExistingTxID = nil
-						staged[i] = st
-						continue
-					}
-
-					// Case 3: Only ambiguous candidates exist (e.g., translingual Ашан/Auchan) ->
-					// NEVER auto-settle and NEVER silently commit as new! Require user review.
-					if len(ambigConf) > 0 {
-						st.DuplicateStatus = DuplicateStatusPotential
-						st.ResolutionAction = ResolutionActionPending
-						st.MatchedExistingTxID = nil
-						staged[i] = st
-						continue
-					}
+				decision, matchedID := SelectPendingSettlementCandidate(candidates)
+				switch decision {
+				case SettlementDecisionAutoSettle:
+					claimedExistingIDs[*matchedID] = true
+					st.DuplicateStatus = DuplicateStatusSettlementUpdate
+					st.ResolutionAction = ResolutionActionApplySettlement
+					st.MatchedExistingTxID = matchedID
+					staged[i] = st
+					continue
+				case SettlementDecisionManualReview:
+					st.DuplicateStatus = DuplicateStatusPotential
+					st.ResolutionAction = ResolutionActionPending
+					st.MatchedExistingTxID = nil
+					staged[i] = st
+					continue
 				}
 			}
 		}

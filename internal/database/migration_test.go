@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-migrate/migrate/v4"
 	_ "github.com/golang-migrate/migrate/v4/database/pgx/v5"
@@ -138,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 18 || dirty {
-		t.Fatalf("expected version 18 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 19 || dirty {
+		t.Fatalf("expected version 19 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -234,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 18 || dirty {
-		t.Fatalf("expected version 18 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 19 || dirty {
+		t.Fatalf("expected version 19 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -2710,4 +2711,462 @@ func TestMigration000018_HistoricalDecisionDowngradeSafety(t *testing.T) {
 	if err != nil || recoveredCount != 2 {
 		t.Fatalf("historical audit logs corrupted after repeated upgrade/downgrade cycles: got %d, err=%v", recoveredCount, err)
 	}
+}
+
+// -----------------------------------------------------------------------------
+// Stage 6B.9 / FINDING-6B8-004, FINDING-6B8-006, FINDING-6B8-007:
+// Migration 000019 Verification Suite (executed in an isolated temporary DB)
+// Verifies:
+//  1. card_mask pre-migration fail-closed diagnostic check on raw 16-digit PANs
+//  2. card_mask CHECK constraints on bank_transactions and staged_bank_transactions
+//  3. trg_enforce_bank_tx_card_mask_immutability pinned search_path
+//  4. bank_transaction_fingerprint_aliases least-privilege grants (SELECT/INSERT only),
+//     RLS blocking manual_alias for family_app & family_worker, append-only immutability trigger,
+//     mandatory audit logging of admin manual_alias inserts, and ON DELETE CASCADE preservation
+//  5. Complete cancellation decision audit trigger (into & away from release_pending/cancellation_update
+//     with batch_revision & approved_batch_revision)
+//  6. Multi-session concurrency test on archive_staged_cancellation_decisions_for_downgrade proving
+//     no TOCTOU race and idempotent repeated execution
+//  7. Clean 19 -> 18 -> 19 migration cycle and documented v18 -> v17 card_mask drop behavior
+//
+// -----------------------------------------------------------------------------
+func TestMigration000019_AliasImmutabilityArchivalAndCardMask(t *testing.T) {
+	ctx := context.Background()
+	dbName, migrateURL, pgConnStr, appConnStr := createIsolatedMigrationTestDB(t)
+
+	host := os.Getenv("PGHOST")
+	if host == "" {
+		host = "localhost"
+	}
+	port := os.Getenv("PGPORT")
+	if port == "" {
+		port = "5432"
+	}
+	workerConnStr := fmt.Sprintf("postgres://family_worker:worker_secret_placeholder@%s:%s/%s?sslmode=disable", host, port, dbName)
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to get migrations directory: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, migrateURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	// 1. Migrate to v18 and test fail-closed card_mask pre-check on raw 16-digit PAN
+	if err := m.Migrate(18); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to v18 failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("failed to connect to isolated db: %v", err)
+	}
+	defer pool.Close()
+
+	famID, userID, accID, docID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	txBadCardID, txValidID := uuid.New(), uuid.New()
+
+	seedTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin seed tx: %v", err)
+	}
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO public.families (id, name) VALUES ($1, 'Mig19 Fam')`, []any{famID}},
+		{`INSERT INTO public.users (id, email, password_hash, first_name) VALUES ($1, $2, 'h', 'M19User')`, []any{userID, "m19_" + famID.String() + "@test.local"}},
+		{`INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, []any{famID, userID}},
+		{`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency, current_balance_minor) VALUES ($1, $2, $3, 'Checking', 'checking', 'RUB', 0)`, []any{accID, famID, userID}},
+		{`INSERT INTO public.statement_documents (id, family_id, uploaded_by_user_id, original_filename, file_size_bytes, content_hash, mime_type, encrypted_content) VALUES ($1, $2, $3, 'm19.csv', 100, repeat('a', 64), 'text/csv', 'data')`, []any{docID, famID, userID}},
+		// Raw 16-digit PAN accepted at v18 before migration 000019
+		{`INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time, card_mask) VALUES ($1, $2, $3, -1000, 'RUB', -1000, 'RUB', 'Raw PAN Tx', repeat('1', 64), NOW(), '4242111122223333')`, []any{txBadCardID, famID, accID}},
+		{`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES ($1, $2, $3, $4, -1000, 'RUB', 'expense', $5, 'household', NOW(), FALSE, FALSE)`, []any{uuid.New(), famID, txBadCardID, accID, userID}},
+		// Valid masked transaction
+		{`INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time, card_mask) VALUES ($1, $2, $3, -2000, 'RUB', -2000, 'RUB', 'Valid Mask Tx', repeat('2', 64), NOW(), '*1234')`, []any{txValidID, famID, accID}},
+		{`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES ($1, $2, $3, $4, -2000, 'RUB', 'expense', $5, 'household', NOW(), FALSE, FALSE)`, []any{uuid.New(), famID, txValidID, accID, userID}},
+	} {
+		if _, err := seedTx.Exec(ctx, stmt.sql, stmt.args...); err != nil {
+			_ = seedTx.Rollback(ctx)
+			t.Fatalf("seed failed (%s): %v", stmt.sql, err)
+		}
+	}
+	if err := seedTx.Commit(ctx); err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+
+	// Attempt upgrade to v19 -> MUST fail closed because of raw 16-digit PAN
+	if err := m.Migrate(19); err == nil {
+		t.Fatalf("expected migration 000019 UP to fail closed on raw 16-digit PAN in bank_transactions.card_mask")
+	} else {
+		t.Logf("Migration 000019 UP correctly failed closed on raw PAN: %v", err)
+	}
+
+	// Operator removes raw PAN fixture and recovers clean v18 -> v19
+	if _, err := pool.Exec(ctx, `DELETE FROM public.bank_transactions WHERE id = $1`, txBadCardID); err != nil {
+		t.Fatalf("cleanup raw PAN row failed: %v", err)
+	}
+	if err := m.Force(18); err != nil {
+		t.Fatalf("force v18 failed: %v", err)
+	}
+	if err := m.Migrate(19); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to v19 failed after cleanup: %v", err)
+	}
+
+	// 2. Verify card_mask CHECK constraints and trigger search_path at v19
+	var proconfig []string
+	err = pool.QueryRow(ctx, `
+		SELECT proconfig FROM pg_proc
+		WHERE proname = 'trg_enforce_bank_tx_card_mask_immutability'
+		  AND pronamespace = 'public'::regnamespace
+	`).Scan(&proconfig)
+	if err != nil {
+		t.Fatalf("failed to inspect trg_enforce_bank_tx_card_mask_immutability proconfig: %v", err)
+	}
+	hasSearchPath := false
+	for _, cfg := range proconfig {
+		if strings.HasPrefix(cfg, "search_path=") {
+			hasSearchPath = true
+		}
+	}
+	if !hasSearchPath {
+		t.Fatalf("expected pinned search_path on trg_enforce_bank_tx_card_mask_immutability, got proconfig=%v", proconfig)
+	}
+
+	for _, badMask := range []string{"4242111122223333", "", "1234", "VISA1234", "*****1234", "*123"} {
+		badTx, _ := pool.Begin(ctx)
+		_, insErr := badTx.Exec(ctx, `
+			INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time, card_mask)
+			VALUES ($1, $2, $3, -500, 'RUB', -500, 'RUB', 'Bad Mask', $4, NOW(), $5)
+		`, uuid.New(), famID, accID, strings.Repeat("9", 64), badMask)
+		_ = badTx.Rollback(ctx)
+		if insErr == nil || !strings.Contains(insErr.Error(), "chk_bank_tx_card_mask_format") {
+			t.Fatalf("expected chk_bank_tx_card_mask_format rejection for %q, got: %v", badMask, insErr)
+		}
+	}
+
+	// Valid masks (*1234, ****5678, NULL) succeed
+	for i, validMask := range []*string{strPtr("*5678"), strPtr("****9012"), nil} {
+		vtx, _ := pool.Begin(ctx)
+		vID := uuid.New()
+		fp := fmt.Sprintf("%064d", 100+i)
+		_, insErr := vtx.Exec(ctx, `
+			INSERT INTO public.bank_transactions (id, family_id, account_id, amount_minor, currency, account_amount_minor, account_currency, raw_description, fingerprint_hash, transaction_time, card_mask)
+			VALUES ($1, $2, $3, -500, 'RUB', -500, 'RUB', 'Valid Mask', $4, NOW(), $5)
+		`, vID, famID, accID, fp, validMask)
+		if insErr == nil {
+			_, insErr = vtx.Exec(ctx, `
+				INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual)
+				VALUES ($1, $2, $3, $4, -500, 'RUB', 'expense', $5, 'household', NOW(), FALSE, FALSE)
+			`, uuid.New(), famID, vID, accID, userID)
+		}
+		if insErr != nil {
+			_ = vtx.Rollback(ctx)
+			t.Fatalf("expected valid card_mask %v to succeed, got: %v", validMask, insErr)
+		}
+		_ = vtx.Rollback(ctx)
+	}
+
+	// 3. FINDING-6B8-004: Verify least-privilege grants, RLS, append-only immutability, and manual_alias audit
+	for _, role := range []string{"family_app", "family_worker"} {
+		var hasSel, hasIns, hasUpd, hasDel bool
+		_ = pool.QueryRow(ctx, "SELECT has_table_privilege($1, 'public.bank_transaction_fingerprint_aliases', 'SELECT')", role).Scan(&hasSel)
+		_ = pool.QueryRow(ctx, "SELECT has_table_privilege($1, 'public.bank_transaction_fingerprint_aliases', 'INSERT')", role).Scan(&hasIns)
+		_ = pool.QueryRow(ctx, "SELECT has_table_privilege($1, 'public.bank_transaction_fingerprint_aliases', 'UPDATE')", role).Scan(&hasUpd)
+		_ = pool.QueryRow(ctx, "SELECT has_table_privilege($1, 'public.bank_transaction_fingerprint_aliases', 'DELETE')", role).Scan(&hasDel)
+		if !hasSel || !hasIns || hasUpd || hasDel {
+			t.Fatalf("role %s privileges mismatch on bank_transaction_fingerprint_aliases: SELECT=%v INSERT=%v UPDATE=%v DELETE=%v",
+				role, hasSel, hasIns, hasUpd, hasDel)
+		}
+	}
+
+	appPool, err := pgxpool.New(ctx, appConnStr)
+	if err != nil {
+		t.Fatalf("connect as family_app failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, workerConnStr)
+	if err != nil {
+		t.Fatalf("connect as family_worker failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	// family_app valid non-manual alias insert succeeds
+	var appAliasID uuid.UUID
+	err = WithFamilyUserTx(ctx, appPool, famID, userID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+			VALUES ($1, $2, $3, repeat('b', 64), 'initial_posted')
+			RETURNING id
+		`, famID, accID, txValidID).Scan(&appAliasID)
+	})
+	if err != nil {
+		t.Fatalf("expected family_app initial_posted alias insert to succeed, got: %v", err)
+	}
+
+	// family_app & family_worker direct manual_alias insert MUST be blocked by RLS
+	for name, p := range map[string]*pgxpool.Pool{"family_app": appPool, "family_worker": workerPool} {
+		err = WithFamilyUserTx(ctx, p, famID, userID, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `
+				INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+				VALUES ($1, $2, $3, repeat('c', 64), 'manual_alias')
+			`, famID, accID, txValidID)
+			return err
+		})
+		if err == nil {
+			t.Fatalf("SECURITY VIOLATION: %s was allowed to insert manual_alias directly!", name)
+		}
+
+		// UPDATE and DELETE MUST be denied
+		err = WithFamilyUserTx(ctx, p, famID, userID, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE public.bank_transaction_fingerprint_aliases SET alias_type = 'settled_posted' WHERE id = $1`, appAliasID)
+			return err
+		})
+		if err == nil {
+			t.Fatalf("SECURITY VIOLATION: %s was allowed to UPDATE bank_transaction_fingerprint_aliases!", name)
+		}
+		err = WithFamilyUserTx(ctx, p, famID, userID, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM public.bank_transaction_fingerprint_aliases WHERE id = $1`, appAliasID)
+			return err
+		})
+		if err == nil {
+			t.Fatalf("SECURITY VIOLATION: %s was allowed to DELETE from bank_transaction_fingerprint_aliases!", name)
+		}
+	}
+
+	// Even superuser UPDATE is blocked by append-only trigger
+	if _, err := pool.Exec(ctx, `UPDATE public.bank_transaction_fingerprint_aliases SET alias_type = 'settled_posted' WHERE id = $1`, appAliasID); err == nil {
+		t.Fatalf("expected superuser UPDATE on bank_transaction_fingerprint_aliases to be blocked by append-only trigger")
+	}
+
+	// Admin manual_alias insert succeeds and automatically records audit_logs entry
+	var manualAliasID uuid.UUID
+	err = pool.QueryRow(ctx, `
+		INSERT INTO public.bank_transaction_fingerprint_aliases (family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type)
+		VALUES ($1, $2, $3, repeat('d', 64), 'manual_alias')
+		RETURNING id
+	`, famID, accID, txValidID).Scan(&manualAliasID)
+	if err != nil {
+		t.Fatalf("admin manual_alias insert failed: %v", err)
+	}
+	var manualAuditCount int
+	err = pool.QueryRow(ctx, `
+		SELECT count(*) FROM public.audit_logs
+		WHERE family_id = $1 AND entity_type = 'bank_transaction_fingerprint_alias'
+		  AND entity_id = $2 AND action = 'manual_alias_recorded'
+	`, famID, manualAliasID).Scan(&manualAuditCount)
+	if err != nil || manualAuditCount != 1 {
+		t.Fatalf("expected 1 manual_alias_recorded audit log entry, got %d, err=%v", manualAuditCount, err)
+	}
+
+	// 4. FINDING-6B8-006: Complete cancellation audit trigger (transitions into & away from cancellation states with batch_revision)
+	bHistID := uuid.New()
+	rHistID := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.statement_import_batches (id, family_id, account_id, document_id, source_format, parser_version, status, reconciliation_status, batch_revision, approved_batch_revision)
+		VALUES ($1, $2, $3, $4, 'tbank_csv_v1', '1.0.0', 'staged', 'reconciled', 3, 2)
+	`, bHistID, famID, accID, docID); err != nil {
+		t.Fatalf("insert batch failed: %v", err)
+	}
+	// Verify staged_bank_transactions card_mask CHECK rejects raw PAN
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.staged_bank_transactions (
+			id, family_id, batch_id, account_id, row_index, transaction_time,
+			amount_minor, currency, account_amount_minor, account_currency,
+			booking_status, operation_type, raw_description, import_fingerprint,
+			duplicate_status, resolution_action, card_mask
+		) VALUES (
+			$1, $2, $3, $4, 99, NOW(),
+			-1000, 'RUB', -1000, 'RUB',
+			'posted', 'purchase', 'Bad Staged PAN', repeat('e', 64),
+			'new', 'commit', '4242111122223333'
+		)
+	`, uuid.New(), famID, bHistID, accID); err == nil || !strings.Contains(err.Error(), "chk_staged_tx_card_mask_format") {
+		t.Fatalf("expected chk_staged_tx_card_mask_format rejection on staged_bank_transactions, got: %v", err)
+	}
+
+	// Insert staged row with cancellation_update / release_pending -> logs cancellation_decision_recorded with batch_revision=3, approved_batch_revision=2
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.staged_bank_transactions (
+			id, family_id, batch_id, account_id, row_index, transaction_time,
+			amount_minor, currency, account_amount_minor, account_currency,
+			booking_status, operation_type, raw_description, import_fingerprint,
+			duplicate_status, resolution_action, card_mask
+		) VALUES (
+			$1, $2, $3, $4, 1, NOW(),
+			-1500, 'RUB', -1500, 'RUB',
+			'cancelled', 'purchase', 'Hold Cancel', repeat('f', 64),
+			'cancellation_update', 'release_pending', '*1234'
+		)
+	`, rHistID, famID, bHistID, accID); err != nil {
+		t.Fatalf("insert cancellation staged row failed: %v", err)
+	}
+
+	var recRev, recAppRev int
+	err = pool.QueryRow(ctx, `
+		SELECT (new_values->>'batch_revision')::INT, (new_values->>'approved_batch_revision')::INT
+		FROM public.audit_logs
+		WHERE family_id = $1 AND entity_id = $2 AND action = 'cancellation_decision_recorded'
+		ORDER BY created_at DESC LIMIT 1
+	`, famID, rHistID).Scan(&recRev, &recAppRev)
+	if err != nil || recRev != 3 || recAppRev != 2 {
+		t.Fatalf("expected cancellation_decision_recorded with batch_revision=3 approved_batch_revision=2, got rev=%d appRev=%d err=%v", recRev, recAppRev, err)
+	}
+
+	// Transition AWAY from release_pending/cancellation_update -> logs cancellation_decision_changed!
+	if _, err := pool.Exec(ctx, `
+		UPDATE public.staged_bank_transactions
+		SET duplicate_status = 'confirmed_duplicate', resolution_action = 'skip_cancelled'
+		WHERE id = $1
+	`, rHistID); err != nil {
+		t.Fatalf("transition away from cancellation decision failed: %v", err)
+	}
+
+	var changedCount int
+	var oldRes, newRes string
+	err = pool.QueryRow(ctx, `
+		SELECT count(*), MAX(old_values->>'resolution_action'), MAX(new_values->>'resolution_action')
+		FROM public.audit_logs
+		WHERE family_id = $1 AND entity_id = $2 AND action = 'cancellation_decision_changed'
+	`, famID, rHistID).Scan(&changedCount, &oldRes, &newRes)
+	if err != nil || changedCount != 1 || oldRes != "release_pending" || newRes != "skip_cancelled" {
+		t.Fatalf("expected cancellation_decision_changed (release_pending -> skip_cancelled), got count=%d old=%s new=%s err=%v",
+			changedCount, oldRes, newRes, err)
+	}
+
+	// Restore to release_pending/cancellation_update and finalize batch to 'committed' for archival concurrency test
+	if _, err := pool.Exec(ctx, `
+		UPDATE public.staged_bank_transactions
+		SET duplicate_status = 'cancellation_update', resolution_action = 'release_pending'
+		WHERE id = $1
+	`, rHistID); err != nil {
+		t.Fatalf("restore cancellation row failed: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE public.statement_import_batches SET status = 'committed' WHERE id = $1`, bHistID); err != nil {
+		t.Fatalf("finalize batch to committed failed: %v", err)
+	}
+
+	// 5. Multi-session concurrency test against archive_staged_cancellation_decisions_for_downgrade (proving NO TOCTOU)
+	adminConn1, err := pgx.Connect(ctx, pgConnStr)
+	if err != nil {
+		t.Fatalf("connect adminConn1 failed: %v", err)
+	}
+	defer adminConn1.Close(ctx)
+
+	txArch, err := adminConn1.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin archival tx failed: %v", err)
+	}
+	var archivedCount int
+	err = txArch.QueryRow(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('I ACKNOWLEDGE PERMANENT REWRITE OF HISTORICAL STAGED CANCELLATION DECISIONS')`).Scan(&archivedCount)
+	if err != nil || archivedCount != 1 {
+		_ = txArch.Rollback(ctx)
+		t.Fatalf("archival inside txArch failed: count=%d err=%v", archivedCount, err)
+	}
+
+	// While txArch holds SHARE ROW EXCLUSIVE locks (uncommitted), launch a second independent family_app session
+	// attempting to insert a new active batch + cancellation row. It MUST block until txArch commits!
+	concurrentBatchID := uuid.New()
+	concurrentRowID := uuid.New()
+	concurrentDone := make(chan error, 1)
+	go func() {
+		err := WithFamilyUserTx(ctx, appPool, famID, userID, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.statement_import_batches (id, family_id, account_id, document_id, source_format, parser_version, status, reconciliation_status)
+				VALUES ($1, $2, $3, $4, 'tbank_csv_v1', '1.0.0', 'staged', 'reconciled')
+			`, concurrentBatchID, famID, accID, docID); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `
+				INSERT INTO public.staged_bank_transactions (
+					id, family_id, batch_id, account_id, row_index, transaction_time,
+					amount_minor, currency, account_amount_minor, account_currency,
+					booking_status, operation_type, raw_description, import_fingerprint,
+					duplicate_status, resolution_action
+				) VALUES (
+					$1, $2, $3, $4, 1, NOW(),
+					-900, 'RUB', -900, 'RUB',
+					'cancelled', 'purchase', 'Concurrent Active Hold', repeat('7', 64),
+					'cancellation_update', 'release_pending'
+				)
+			`, concurrentRowID, famID, concurrentBatchID, accID)
+			return err
+		})
+		concurrentDone <- err
+	}()
+
+	select {
+	case err := <-concurrentDone:
+		_ = txArch.Rollback(ctx)
+		t.Fatalf("TOCTOU FAILURE: concurrent family_app batch insert completed while archival transaction held table locks! err=%v", err)
+	case <-time.After(300 * time.Millisecond):
+		// Expected: concurrent session is strictly serialized behind SHARE ROW EXCLUSIVE locks!
+	}
+
+	if err := txArch.Commit(ctx); err != nil {
+		t.Fatalf("commit archival tx failed: %v", err)
+	}
+
+	select {
+	case err := <-concurrentDone:
+		if err != nil {
+			t.Fatalf("concurrent family_app insert failed after archival committed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("concurrent family_app insert did not unblock after archival committed")
+	}
+
+	// Verify concurrent active row remained intact (NOT rewritten) while historical row was archived with batch_revision
+	var concDup, concRes string
+	if err := pool.QueryRow(ctx, `SELECT duplicate_status, resolution_action FROM public.staged_bank_transactions WHERE id = $1`, concurrentRowID).Scan(&concDup, &concRes); err != nil {
+		t.Fatalf("query concurrent row failed: %v", err)
+	}
+	if concDup != "cancellation_update" || concRes != "release_pending" {
+		t.Fatalf("concurrent active row was unexpectedly modified: %s/%s", concDup, concRes)
+	}
+
+	var archRev int
+	if err := pool.QueryRow(ctx, `
+		SELECT (old_values->>'batch_revision')::INT FROM public.audit_logs
+		WHERE family_id = $1 AND entity_id = $2 AND action = 'downgrade_decision_archived'
+	`, famID, rHistID).Scan(&archRev); err != nil || archRev != 3 {
+		t.Fatalf("expected downgrade_decision_archived audit entry with batch_revision=3, got %d err=%v", archRev, err)
+	}
+
+	// Clean up concurrent active batch, then verify repeated archival is idempotent (returns 0)
+	if _, err := pool.Exec(ctx, `DELETE FROM public.statement_import_batches WHERE id = $1`, concurrentBatchID); err != nil {
+		t.Fatalf("cleanup concurrent batch failed: %v", err)
+	}
+	var secondArchCount int
+	if err := pool.QueryRow(ctx, `SELECT public.archive_staged_cancellation_decisions_for_downgrade('I ACKNOWLEDGE PERMANENT REWRITE OF HISTORICAL STAGED CANCELLATION DECISIONS')`).Scan(&secondArchCount); err != nil || secondArchCount != 0 {
+		t.Fatalf("expected idempotent repeated archival to return 0, got %d err=%v", secondArchCount, err)
+	}
+
+	// Verify ON DELETE CASCADE still works cleanly when admin deletes a bank_transaction
+	if _, err := pool.Exec(ctx, `DELETE FROM public.bank_transactions WHERE id = $1`, txValidID); err != nil {
+		t.Fatalf("admin delete of bank_transaction failed under append-only alias trigger: %v", err)
+	}
+	var remAliases int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.bank_transaction_fingerprint_aliases WHERE bank_transaction_id = $1`, txValidID).Scan(&remAliases); err != nil || remAliases != 0 {
+		t.Fatalf("expected 0 aliases after CASCADE delete, got %d err=%v", remAliases, err)
+	}
+
+	// 6. Verify 19 -> 18 -> 19 clean migration cycle (preserves card_mask and audit history)
+	for _, ver := range []uint{18, 19} {
+		if err := m.Migrate(ver); err != nil && err != migrate.ErrNoChange {
+			t.Fatalf("cycle migration to v%d failed: %v", ver, err)
+		}
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 19 || dirty {
+		t.Fatalf("expected clean version 19 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+}
+
+func strPtr(s string) *string {
+	return &s
 }

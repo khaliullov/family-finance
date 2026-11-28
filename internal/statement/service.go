@@ -981,13 +981,77 @@ func (s *Service) PromoteBatch(
 		}
 
 		// 5. Promote Staged Rows
-		// Under the account FOR UPDATE lock, snapshot pre-existing fingerprint multiplicity so
-		// concurrent imports of the same statement cannot double-commit identical rows.
-		preExistingFpCount := make(map[string]int)
+		// Under the account FOR UPDATE lock and BEFORE inserting any row from this batch,
+		// eagerly snapshot pre-existing fingerprint matches for every distinct fingerprint
+		// in the batch. Eager snapshotting guarantees that an earlier explicit user override
+		// (e.g. confirmed_duplicate -> commit) cannot inflate the baseline and silently drop
+		// a subsequent approved new/commit row with the same fingerprint.
+		preExistingFpMatches := make(map[string][]fingerprintMatchRow)
+		totalBatchFpCount := make(map[string]int)
+		for _, row := range stagedRows {
+			if row.BookingStatus == "cancelled" {
+				continue
+			}
+			totalBatchFpCount[row.ImportFingerprint]++
+			if _, loaded := preExistingFpMatches[row.ImportFingerprint]; loaded {
+				continue
+			}
+			var legacyPendingFp string
+			if row.BookingStatus == "posted" {
+				legacyPendingFp = ComputeImportFingerprint(
+					accountID,
+					"pending",
+					nil,
+					row.TransactionTime,
+					row.AccountAmountMinor,
+					row.AccountCurrency,
+					row.RawDescription,
+				)
+			}
+			existingMatches, err := queryFingerprintMatches(
+				ctx, tx, familyID, accountID, row.ImportFingerprint, row.BookingStatus, legacyPendingFp, row.AccountAmountMinor,
+			)
+			if err != nil {
+				return fmt.Errorf("failed to snapshot pre-existing fingerprint multiplicity for row %d: %w", row.RowIndex, err)
+			}
+			preExistingFpMatches[row.ImportFingerprint] = existingMatches
+		}
+
+		markConcurrentlySkipped := func(row StagedBankTransaction, matchedTxID uuid.UUID, reason string) error {
+			_, err := tx.Exec(ctx, `
+				UPDATE public.staged_bank_transactions
+				SET duplicate_status = $1,
+				    resolution_action = $2,
+				    matched_existing_tx_id = $3
+				WHERE family_id = $4 AND id = $5
+			`, DuplicateStatusConfirmed, ResolutionActionSkipDuplicate, matchedTxID, familyID, row.ID)
+			if err != nil {
+				return fmt.Errorf("failed to update concurrently skipped staged row %d: %w", row.RowIndex, err)
+			}
+			if err := recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", row.ID, "staged_row_concurrent_duplicate_skipped", map[string]any{
+				"duplicate_status":       row.DuplicateStatus,
+				"resolution_action":      row.ResolutionAction,
+				"matched_existing_tx_id": row.MatchedExistingTxID,
+			}, map[string]any{
+				"batch_id":               batchID,
+				"row_index":              row.RowIndex,
+				"reason":                 reason,
+				"duplicate_status":       DuplicateStatusConfirmed,
+				"resolution_action":      ResolutionActionSkipDuplicate,
+				"matched_existing_tx_id": matchedTxID,
+			}); err != nil {
+				return fmt.Errorf("failed to record audit log for concurrently skipped staged row %d: %w", row.RowIndex, err)
+			}
+			result.TransactionsSkipped++
+			return nil
+		}
+
 		seenFpInBatch := make(map[string]int)
 
 		for _, row := range stagedRows {
-			seenFpInBatch[row.ImportFingerprint]++
+			if row.BookingStatus != "cancelled" {
+				seenFpInBatch[row.ImportFingerprint]++
+			}
 
 			// Skip duplicate and skip cancelled rows
 			if row.ResolutionAction == ResolutionActionSkipDuplicate || row.ResolutionAction == ResolutionActionSkipCancelled {
@@ -1003,50 +1067,38 @@ func (s *Service) PromoteBatch(
 
 			switch row.ResolutionAction {
 			case ResolutionActionCommit:
-				// Revalidate deduplication under account FOR UPDATE lock for auto-staged 'new' rows
-				// (explicit user overrides of 'potential_duplicate' -> 'commit' are honored).
+				// Revalidate deduplication against the pre-loop snapshot under account FOR UPDATE lock
+				// for auto-staged 'new' rows (explicit user overrides of duplicate/potential rows to 'commit' are honored).
 				if row.DuplicateStatus == DuplicateStatusNew {
 					if row.SourceExternalID != nil && strings.TrimSpace(*row.SourceExternalID) != "" {
-						var extExists bool
+						var matchedExtTxID uuid.UUID
 						err = tx.QueryRow(ctx, `
-							SELECT EXISTS (
-								SELECT 1 FROM public.bank_transactions
-								WHERE family_id = $1 AND account_id = $2 AND external_id = $3
-							)
-						`, familyID, accountID, strings.TrimSpace(*row.SourceExternalID)).Scan(&extExists)
-						if err != nil {
+							SELECT id FROM public.bank_transactions
+							WHERE family_id = $1 AND account_id = $2 AND external_id = $3
+							LIMIT 1
+						`, familyID, accountID, strings.TrimSpace(*row.SourceExternalID)).Scan(&matchedExtTxID)
+						if err == nil {
+							if err := markConcurrentlySkipped(row, matchedExtTxID, "concurrent_external_id_match"); err != nil {
+								return err
+							}
+							continue
+						} else if !errors.Is(err, pgx.ErrNoRows) {
 							return fmt.Errorf("failed to revalidate external_id for row %d: %w", row.RowIndex, err)
 						}
-						if extExists {
-							result.TransactionsSkipped++
-							continue
-						}
 					}
 
-					if _, loaded := preExistingFpCount[row.ImportFingerprint]; !loaded {
-						var legacyPendingFp string
-						if row.BookingStatus == "posted" {
-							legacyPendingFp = ComputeImportFingerprint(
-								accountID,
-								"pending",
-								nil,
-								row.TransactionTime,
-								row.AccountAmountMinor,
-								row.AccountCurrency,
-								row.RawDescription,
-							)
+					preMatches := preExistingFpMatches[row.ImportFingerprint]
+					occ := seenFpInBatch[row.ImportFingerprint]
+					if occ <= len(preMatches) {
+						unambiguous := (len(preMatches) == 1 && !preMatches[0].matchedManualAlias) ||
+							(len(preMatches) > 1 && isHomogeneousMultiplicity(preMatches) && totalBatchFpCount[row.ImportFingerprint] >= len(preMatches))
+						if !unambiguous {
+							return fmt.Errorf("%w: concurrent ambiguous fingerprint match detected for row %d during promotion; re-review required", ErrUnresolvedStagedRows, row.RowIndex)
 						}
-						existingMatches, err := queryFingerprintMatches(
-							ctx, tx, familyID, accountID, row.ImportFingerprint, row.BookingStatus, legacyPendingFp, row.AccountAmountMinor,
-						)
-						if err != nil {
-							return fmt.Errorf("failed to revalidate fingerprint multiplicity for row %d: %w", row.RowIndex, err)
+						matchedID := preMatches[occ-1].id
+						if err := markConcurrentlySkipped(row, matchedID, "concurrent_fingerprint_match"); err != nil {
+							return err
 						}
-						preExistingFpCount[row.ImportFingerprint] = len(existingMatches)
-					}
-
-					if seenFpInBatch[row.ImportFingerprint] <= preExistingFpCount[row.ImportFingerprint] {
-						result.TransactionsSkipped++
 						continue
 					}
 				}

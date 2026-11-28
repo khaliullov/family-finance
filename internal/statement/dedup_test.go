@@ -380,7 +380,7 @@ func TestMatchStagedRows_MultipleRowsMatchingSamePendingHold(t *testing.T) {
 			) VALUES (
 				$1, $2, $3, $4, 1,
 				-25000, 'RUB', -25000, 'RUB',
-				'pending', 'purchase', $5, 'Restaurant Hold'
+				'pending', 'purchase', $5, 'Restaurant Bistro Hold'
 			)
 		`, pendingTxID, familyID, accountID, fpPending, tPending)
 		if err != nil {
@@ -416,7 +416,7 @@ func TestMatchStagedRows_MultipleRowsMatchingSamePendingHold(t *testing.T) {
 			AccountCurrency:    "RUB",
 			BookingStatus:      "posted",
 			OperationType:      "purchase",
-			RawDescription:     "Restaurant Dinner 1",
+			RawDescription:     "Restaurant Bistro Dinner 1",
 		},
 		{
 			RowIndex:           2,
@@ -428,7 +428,7 @@ func TestMatchStagedRows_MultipleRowsMatchingSamePendingHold(t *testing.T) {
 			AccountCurrency:    "RUB",
 			BookingStatus:      "posted",
 			OperationType:      "purchase",
-			RawDescription:     "Restaurant Dinner 2",
+			RawDescription:     "Restaurant Bistro Dinner 2",
 		},
 	}
 
