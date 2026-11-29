@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,7 +16,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khaliullov/family-finance/internal/account"
+	"github.com/khaliullov/family-finance/internal/api"
 	"github.com/khaliullov/family-finance/internal/auth"
+	"github.com/khaliullov/family-finance/internal/categorizer"
 	"github.com/khaliullov/family-finance/internal/connector"
 	"github.com/khaliullov/family-finance/internal/connector/fixture"
 	"github.com/khaliullov/family-finance/internal/connector/tbank"
@@ -26,6 +29,7 @@ import (
 	"github.com/khaliullov/family-finance/internal/statement"
 	"github.com/khaliullov/family-finance/internal/telegram"
 	"github.com/khaliullov/family-finance/internal/transaction"
+	"github.com/khaliullov/family-finance/internal/transfermatch"
 )
 
 func main() {
@@ -103,9 +107,18 @@ func main() {
 	}
 
 	// 5. Setup Router and Routes (API operations execute strictly through appPool)
+	var corsOrigins []string
+	if rawOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); rawOrigins != "" {
+		for _, o := range strings.Split(rawOrigins, ",") {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				corsOrigins = append(corsOrigins, trimmed)
+			}
+		}
+	}
 	router, err := setupRouter(appPool, authCfg, RouterOptions{
-		Registry:  registry,
-		CryptoKey: bankCryptoKey,
+		Registry:       registry,
+		CryptoKey:      bankCryptoKey,
+		AllowedOrigins: corsOrigins,
 	})
 	if err != nil {
 		log.Fatalf("[FATAL] Failed to initialize router: %v", err)
@@ -286,14 +299,28 @@ func getWorkerDatabaseConnString(env string) (string, error) {
 
 // RouterOptions holds optional dependencies for the HTTP router.
 type RouterOptions struct {
-	Registry  *connector.Registry
-	CryptoKey []byte
+	Registry       *connector.Registry
+	CryptoKey      []byte
+	Logger         *slog.Logger
+	AllowedOrigins []string
+	RequestTimeout time.Duration
 }
 
 func setupRouter(pool *pgxpool.Pool, authCfg *auth.Config, opts ...RouterOptions) (http.Handler, error) {
 	mux := http.NewServeMux()
 
-	// 1. Health and Readiness Endpoints
+	var opt RouterOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.Logger == nil {
+		opt.Logger = slog.Default()
+	}
+	if opt.RequestTimeout <= 0 {
+		opt.RequestTimeout = 25 * time.Second
+	}
+
+	// 1. Legacy Root Health and Readiness Endpoints (preserved for backward compatibility)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -340,31 +367,49 @@ func setupRouter(pool *pgxpool.Pool, authCfg *auth.Config, opts ...RouterOptions
 
 	// 3. Bank Connection Routes (API enqueues jobs via family_app pool)
 	transactionHandler := transaction.NewHandler(pool, nil)
-	if len(opts) > 0 {
-		if opts[0].Registry != nil {
-			transactionHandler.SetRegistry(opts[0].Registry)
-		}
-		if len(opts[0].CryptoKey) == 32 {
-			transactionHandler.SetCryptoKey(opts[0].CryptoKey)
-		}
+	if opt.Registry != nil {
+		transactionHandler.SetRegistry(opt.Registry)
+	}
+	if len(opt.CryptoKey) == 32 {
+		transactionHandler.SetCryptoKey(opt.CryptoKey)
 	}
 
 	// 4. Statement Ingestion Routes
 	statementParsers := statement.NewDefaultParserRegistry()
 	var statementCryptoKey []byte
-	if len(opts) > 0 && len(opts[0].CryptoKey) == 32 {
-		statementCryptoKey = opts[0].CryptoKey
+	if len(opt.CryptoKey) == 32 {
+		statementCryptoKey = opt.CryptoKey
 	}
 	statementSvc := statement.NewService(pool, statementCryptoKey, statementParsers)
 	statementHandler := statement.NewHandler(statementSvc)
 
-	// 5. Register Domain Routes Protected by AuthMiddleware
+	// 5. Stage 4.0 Versioned API Foundation Routes (Health/Readiness + Read-Only Stage 3 Surfaces)
+	var pinger api.DBPinger
+	if pool != nil {
+		pinger = pool
+	}
+	categoryReader := api.NewPostgresCategoryReader(pool)
+	categorizerSvc := categorizer.NewService(pool)
+	transferMatchSvc := transfermatch.NewService(pool, transfermatch.DefaultConfig())
+	v1Handler := api.NewHandler(pinger, categoryReader, categorizerSvc, transferMatchSvc)
+
+	// 6. Register Domain Routes Protected by AuthMiddleware
 	authMw := auth.AuthMiddleware(jwtMgr, authRepo)
 
+	v1Handler.RegisterRoutes(mux, authMw)
 	authHandler.RegisterRoutes(mux, authMw)
 	accountHandler.RegisterRoutes(mux, authMw)
 	transactionHandler.RegisterRoutes(mux, authMw)
 	statementHandler.RegisterRoutes(mux, authMw)
 
-	return mux, nil
+	// 7. Apply Stage 4.0 HTTP Security & Observability Middleware Chain
+	return api.Chain(
+		mux,
+		api.RequestIDMiddleware,
+		api.RecoveryMiddleware(opt.Logger),
+		api.SecurityHeadersMiddleware,
+		api.CORSMiddleware(opt.AllowedOrigins),
+		api.RequestLoggingMiddleware(opt.Logger),
+		api.TimeoutMiddleware(opt.RequestTimeout),
+	), nil
 }

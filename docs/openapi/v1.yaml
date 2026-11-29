@@ -1,0 +1,1429 @@
+openapi: 3.1.0
+info:
+  title: Family Finance REST API (Implemented v1 Surface)
+  version: 1.0.0-stage4.0
+  description: >
+    Authoritative OpenAPI 3.1 specification for currently implemented /api/v1 endpoints in Family Finance.
+    All monetary values are represented as signed 64-bit integer minor units (e.g. kopeks, cents) with an
+    explicit ISO 4217 uppercase 3-letter currency code. Negative values denote outflows/debits and positive
+    values denote inflows/credits. Floating-point money representations are strictly prohibited.
+    Every tenant-scoped endpoint enforces both verified application authorization and PostgreSQL 16
+    Row-Level Security (FORCE ROW LEVEL SECURITY) via transaction-local set_config('app.current_family_id', ..., true).
+servers:
+  - url: /api/v1
+    description: Versioned Family Finance REST API v1
+
+security:
+  - BearerAuth: []
+
+paths:
+  # =========================================================================
+  # Health & Readiness (Stage 4.0)
+  # =========================================================================
+  /health:
+    get:
+      summary: Service liveness check
+      operationId: getHealthV1
+      tags: [Operations]
+      security: []
+      responses:
+        '200':
+          description: Service process is alive
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /ready:
+    get:
+      summary: Service readiness and database dependency check
+      operationId: getReadyV1
+      tags: [Operations]
+      security: []
+      responses:
+        '200':
+          description: Service and PostgreSQL pool are ready
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+        '503':
+          description: Database dependency is unavailable
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyResponse'
+
+  # =========================================================================
+  # Authentication & Sessions (Implemented Stage 1)
+  # =========================================================================
+  /auth/register:
+    post:
+      summary: Register a new user and bootstrap a family workspace
+      operationId: registerUser
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: User, family, and initial session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/login:
+    post:
+      summary: Authenticate with email and password
+      operationId: loginUser
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/refresh:
+    post:
+      summary: Atomically rotate refresh token and issue a new JWT access token
+      operationId: refreshToken
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: Session rotated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/logout:
+    post:
+      summary: Revoke active refresh session chain
+      operationId: logoutSession
+      tags: [Auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '204':
+          description: Session revoked
+
+  /auth/me:
+    get:
+      summary: Get authenticated user profile and active family context
+      operationId: getMe
+      tags: [Auth]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+      responses:
+        '200':
+          description: Authenticated user profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /auth/sessions:
+    get:
+      summary: List active authentication sessions for the current user
+      operationId: listSessions
+      tags: [Auth]
+      responses:
+        '200':
+          description: Active sessions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SessionDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /auth/sessions/{id}:
+    delete:
+      summary: Revoke a specific session owned by the current user
+      operationId: revokeSession
+      tags: [Auth]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '204':
+          description: Session revoked
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  # =========================================================================
+  # Accounts & Cards (Implemented Stage 1)
+  # =========================================================================
+  /accounts:
+    get:
+      summary: List accounts for the active family
+      operationId: listAccounts
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Family accounts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AccountDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+    post:
+      summary: Create a financial account in the active family
+      operationId: createAccount
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAccountRequest'
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /accounts/{id}:
+    get:
+      summary: Get account details by ID
+      operationId: getAccount
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Account details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+    patch:
+      summary: Update editable account metadata
+      operationId: updateAccount
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAccountRequest'
+      responses:
+        '200':
+          description: Account updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /accounts/{id}/archive:
+    post:
+      summary: Soft-archive an account (preserves historical financial integrity)
+      operationId: archiveAccount
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '204':
+          description: Account archived
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /accounts/{id}/balance:
+    get:
+      summary: Get epistemic balance breakdown including pending holds
+      operationId: getAccountBalance
+      tags: [Accounts]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Epistemic balance snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BalanceInfoDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /accounts/{id}/cards:
+    get:
+      summary: List masked payment cards linked to an account
+      operationId: listAccountCards
+      tags: [Cards]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Masked cards
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CardDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+    post:
+      summary: Attach a masked payment card to an account
+      operationId: createAccountCard
+      tags: [Cards]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCardRequest'
+      responses:
+        '201':
+          description: Masked card created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /cards/{id}:
+    get:
+      summary: Get masked payment card details
+      operationId: getCard
+      tags: [Cards]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Masked card
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+    patch:
+      summary: Update card display name, status, or primary flag
+      operationId: updateCard
+      tags: [Cards]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCardRequest'
+      responses:
+        '200':
+          description: Card updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CardDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /cards/{id}/close:
+    post:
+      summary: Close a payment card
+      operationId: closeCard
+      tags: [Cards]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '204':
+          description: Card closed
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  # =========================================================================
+  # Categories, Rules & Suggested Transfers (Stage 4.0 Read Foundation)
+  # =========================================================================
+  /categories:
+    get:
+      summary: List family categories with deterministic keyset pagination
+      description: >
+        Returns categories belonging to the authenticated family ordered deterministically by
+        is_system DESC, name ASC, id ASC. Supports bounded keyset pagination (1..100 items) and
+        strictly allowlisted type filtering.
+      operationId: listCategoriesV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
+        - name: type
+          in: query
+          required: false
+          description: Filter by category type
+          schema:
+            type: string
+            enum: [expense, income, transfer]
+      responses:
+        '200':
+          description: Paginated list of family categories
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryPageResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /rules:
+    get:
+      summary: List family categorization rules with deterministic keyset pagination
+      description: >
+        Delegates to categorizer.Service.ListRules and returns rules ordered deterministically by
+        priority ASC, created_at ASC, id ASC. Supports allowlisted filters (scope, rule_type, is_active)
+        and bounded keyset pagination (1..100 items).
+      operationId: listRulesV1
+      tags: [Rules]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [family, user]
+        - name: rule_type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - merchant_name_exact
+              - merchant_name_contains
+              - mcc_code
+              - description_regex
+              - amount_range
+        - name: is_active
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Paginated list of categorization rules
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategorizationRulePageResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transfers/suggested:
+    get:
+      summary: List pending suggested transfer matches requiring user confirmation
+      description: >
+        Delegates to transfermatch.Service.ListSuggestedMatches and returns pending Tier 2 transfer
+        suggestions ordered deterministically by confidence_score DESC, created_at ASC, id ASC.
+        Confidence scores are exact NUMERIC(5,2) decimal strings and fees are int64 minor units.
+      operationId: listSuggestedTransfersV1
+      tags: [Transfers]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
+      responses:
+        '200':
+          description: Paginated list of pending suggested transfer matches
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferMatchPageResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  # =========================================================================
+  # Bank Connections & Statement Imports (Implemented Stages 5B & 6B)
+  # =========================================================================
+  /connections/providers:
+    get:
+      summary: List registered bank connector providers
+      operationId: listConnectionProviders
+      tags: [Connections]
+      responses:
+        '200':
+          description: Available bank providers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /connections:
+    get:
+      summary: List bank connections for the active family
+      operationId: listConnections
+      tags: [Connections]
+      responses:
+        '200':
+          description: Bank connections
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+    post:
+      summary: Create a new bank connection
+      operationId: createConnection
+      tags: [Connections]
+      responses:
+        '201':
+          description: Connection created
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /connections/{id}:
+    get:
+      summary: Get bank connection details
+      operationId: getConnection
+      tags: [Connections]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Connection details
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+    delete:
+      summary: Permanently disconnect a bank connection
+      operationId: disconnectConnection
+      tags: [Connections]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Connection disconnected
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports:
+    get:
+      summary: List staged and promoted statement import batches
+      operationId: listStatementImports
+      tags: [StatementImports]
+      responses:
+        '200':
+          description: Statement import batches
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+    post:
+      summary: Upload a bank statement file for staging and deduplication preview
+      operationId: uploadStatementImport
+      tags: [StatementImports]
+      responses:
+        '201':
+          description: Statement batch staged
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '413':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}:
+    get:
+      summary: Get statement import batch details
+      operationId: getStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Import batch details
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/preview:
+    get:
+      summary: Preview staged rows and reconciliation summary for an import batch
+      operationId: previewStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Staged rows preview
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/approve:
+    post:
+      summary: Explicitly approve a staged statement import batch
+      operationId: approveStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Batch approved
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/promote:
+    post:
+      summary: Atomically promote an approved statement batch into the financial ledger
+      operationId: promoteStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Batch promoted
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/cancel:
+    post:
+      summary: Cancel a staged statement import batch
+      operationId: cancelStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Batch cancelled
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/override:
+    post:
+      summary: Record a reconciliation override for an import batch
+      operationId: overrideStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Override recorded
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Short-lived HS256 JWT access token issued by /api/v1/auth/login or /api/v1/auth/refresh.
+
+  headers:
+    XRequestID:
+      description: Correlation identifier echoed on every response for structured log tracing.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]{1,64}$'
+        example: "req-00000000-0000-4000-8000-000000000001"
+
+  parameters:
+    XFamilyID:
+      name: X-Family-ID
+      in: header
+      required: false
+      description: >
+        Optional tenant selector for multi-family users. Never trusted directly; AuthMiddleware
+        verifies active membership in public.family_members and returns 403 Forbidden if unauthorized.
+      schema:
+        type: string
+        format: uuid
+    ResourceUUID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum items per page (bounded between 1 and 100; default 50).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    PageCursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque base64url keyset cursor returned by a previous page response.
+      schema:
+        type: string
+        maxLength: 512
+
+  responses:
+    ProblemDetails:
+      description: RFC 7807 machine-readable error response (never leaks SQL, secrets, or raw bank payloads)
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    TooManyRequests:
+      description: Rate limit exceeded (RFC 7807)
+      headers:
+        Retry-After:
+          description: Seconds until the rate limit window resets
+          schema:
+            type: integer
+        X-Request-ID:
+          $ref: '#/components/headers/XRequestID'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+
+  schemas:
+    ProblemDetails:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          example: "https://familyfinance.local/errors/bad-request"
+        title:
+          type: string
+          example: "Bad Request"
+        status:
+          type: integer
+          example: 400
+        code:
+          type: string
+          enum:
+            - BAD_REQUEST
+            - VALIDATION_ERROR
+            - UNKNOWN_FIELD
+            - TRAILING_DATA
+            - INVALID_UUID
+            - INVALID_CURSOR
+            - INVALID_PAGINATION
+            - INVALID_FILTER
+            - UNAUTHORIZED
+            - FORBIDDEN
+            - NOT_FOUND
+            - CONFLICT
+            - PAYLOAD_TOO_LARGE
+            - UNSUPPORTED_MEDIA_TYPE
+            - UNPROCESSABLE_ENTITY
+            - RATE_LIMITED
+            - INTERNAL_ERROR
+            - SERVICE_UNAVAILABLE
+        detail:
+          type: string
+          example: "invalid pagination limit"
+        instance:
+          type: string
+          example: "/api/v1/categories"
+        request_id:
+          type: string
+          example: "req-00000000-0000-4000-8000-000000000001"
+        invalid_params:
+          type: array
+          items:
+            type: object
+            required: [name, reason]
+            properties:
+              name:
+                type: string
+                example: "limit"
+              reason:
+                type: string
+                example: "must be an integer between 1 and 100"
+
+    HealthResponse:
+      type: object
+      required: [status, api_version]
+      properties:
+        status:
+          type: string
+          enum: [UP]
+        api_version:
+          type: string
+          example: "v1"
+
+    ReadyResponse:
+      type: object
+      required: [status, database, api_version]
+      properties:
+        status:
+          type: string
+          enum: [READY, UNAVAILABLE]
+        database:
+          type: string
+          enum: [UP, DOWN]
+        api_version:
+          type: string
+          example: "v1"
+
+    MoneyDTO:
+      type: object
+      description: >
+        Exact signed integer minor units with explicit ISO 4217 uppercase 3-letter currency code.
+        Negative values represent outflows/debits; positive values represent inflows/credits.
+      required: [amount_minor, currency]
+      properties:
+        amount_minor:
+          type: integer
+          format: int64
+          example: -125050
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+
+    RegisterRequest:
+      type: object
+      required: [email, password, first_name, family_name]
+      properties:
+        email:
+          type: string
+          format: email
+          example: "user@example.test"
+        password:
+          type: string
+          minLength: 10
+          maxLength: 128
+        first_name:
+          type: string
+          example: "Alex"
+        family_name:
+          type: string
+          example: "Household Demo"
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: "user@example.test"
+        password:
+          type: string
+          minLength: 10
+          maxLength: 128
+
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+
+    AuthResponse:
+      type: object
+      required: [access_token, refresh_token, token_type, expires_in]
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          example: "Bearer"
+        expires_in:
+          type: integer
+          example: 900
+
+    MeResponse:
+      type: object
+      properties:
+        user:
+          type: object
+        family_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [owner, partner, viewer]
+
+    SessionDTO:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_agent:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+
+    AccountDTO:
+      type: object
+      required: [id, family_id, owner_user_id, name, type, currency, is_archived, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        family_id:
+          type: string
+          format: uuid
+        owner_user_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: "Everyday Checking"
+        type:
+          type: string
+          enum: [checking, credit_card, savings, deposit, cash]
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        current_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        available_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        debt_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        credit_limit_minor:
+          type: [integer, "null"]
+          format: int64
+        is_archived:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateAccountRequest:
+      type: object
+      required: [name, type, currency]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: "Savings Vault"
+        type:
+          type: string
+          enum: [checking, credit_card, savings, deposit, cash]
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        credit_limit_minor:
+          type: integer
+          format: int64
+
+    UpdateAccountRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+
+    BalanceInfoDTO:
+      type: object
+      required: [account_id, account_type, currency, current_balance_state, available_balance_state, pending_holds_minor, pending_holds_count]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        account_type:
+          type: string
+          enum: [checking, credit_card, savings, deposit, cash]
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        current_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        current_balance_state:
+          type: string
+          enum: [known, unknown, unavailable]
+        available_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        available_balance_state:
+          type: string
+          enum: [known, unknown, unavailable]
+        credit_limit_minor:
+          type: [integer, "null"]
+          format: int64
+        debt_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        pending_holds_minor:
+          type: integer
+          format: int64
+        pending_holds_count:
+          type: integer
+        calculated_available_minor:
+          type: [integer, "null"]
+          format: int64
+
+    CardDTO:
+      type: object
+      required: [id, account_id, masked_pan, display_name, payment_system, is_virtual, is_primary, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        masked_pan:
+          type: string
+          example: "*0000"
+        display_name:
+          type: string
+          example: "Virtual Debit Card"
+        payment_system:
+          type: string
+          enum: [MIR, VISA, MASTERCARD, OTHER]
+        is_virtual:
+          type: boolean
+        is_primary:
+          type: boolean
+        status:
+          type: string
+          enum: [ACTIVE, BLOCKED, CLOSED]
+
+    CreateCardRequest:
+      type: object
+      required: [masked_pan, display_name, payment_system]
+      properties:
+        masked_pan:
+          type: string
+          example: "*0000"
+        display_name:
+          type: string
+          example: "Virtual Debit Card"
+        payment_system:
+          type: string
+          enum: [MIR, VISA, MASTERCARD, OTHER]
+        is_virtual:
+          type: boolean
+        is_primary:
+          type: boolean
+
+    UpdateCardRequest:
+      type: object
+      properties:
+        display_name:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, BLOCKED, CLOSED]
+        is_primary:
+          type: boolean
+
+    CategoryDTO:
+      type: object
+      required: [id, name, type, is_system, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        parent_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+          example: "Groceries"
+        type:
+          type: string
+          enum: [expense, income, transfer]
+        icon:
+          type: [string, "null"]
+          example: "shopping-cart"
+        color:
+          type: [string, "null"]
+          example: "#2E7D32"
+        is_system:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CategoryPageResponse:
+      type: object
+      required: [items, limit, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategoryDTO'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+
+    CategorizationRuleDTO:
+      type: object
+      required: [id, created_by_user_id, category_id, priority, scope, direction, rule_type, match_value, is_active, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        created_by_user_id:
+          type: string
+          format: uuid
+        category_id:
+          type: string
+          format: uuid
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          example: 100
+        scope:
+          type: string
+          enum: [family, user]
+        account_id:
+          type: [string, "null"]
+          format: uuid
+        direction:
+          type: string
+          enum: [any, debit, credit]
+        rule_type:
+          type: string
+          enum:
+            - merchant_name_exact
+            - merchant_name_contains
+            - mcc_code
+            - description_regex
+            - amount_range
+        match_value:
+          type: string
+          example: "SYNTHETIC GROCERY STORE"
+        min_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        max_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        currency:
+          type: [string, "null"]
+          pattern: '^[A-Z]{3}$'
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CategorizationRulePageResponse:
+      type: object
+      required: [items, limit, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategorizationRuleDTO'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+
+    TransferMatchExplanationDTO:
+      type: object
+      required: [rule_version, tier, scenario, evidence_codes, summary, time_delta_seconds, amount_delta_minor, fee_minor, source_currency, destination_currency, cross_currency, is_credit_card_repayment]
+      properties:
+        rule_version:
+          type: string
+          example: "stage3-v1"
+        tier:
+          type: integer
+          enum: [1, 2, 3]
+        scenario:
+          type: string
+          example: "tier2_delayed_interbank"
+        evidence_codes:
+          type: array
+          items:
+            type: string
+        summary:
+          type: string
+          example: "Suggested internal transfer with inter-bank settlement delay"
+        time_delta_seconds:
+          type: integer
+          format: int64
+        posted_delta_seconds:
+          type: [integer, "null"]
+          format: int64
+        amount_delta_minor:
+          type: integer
+          format: int64
+        fee_minor:
+          type: integer
+          format: int64
+          minimum: 0
+        source_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        destination_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        cross_currency:
+          type: boolean
+        is_credit_card_repayment:
+          type: boolean
+        ambiguous_candidate_count:
+          type: integer
+        overrides_prior_rejection:
+          type: boolean
+
+    TransferMatchDTO:
+      type: object
+      required: [id, source_bank_transaction_id, destination_bank_transaction_id, match_type, confidence_score, status, fee_minor, is_credit_card_repayment, matched_at, explanation, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_bank_transaction_id:
+          type: string
+          format: uuid
+        destination_bank_transaction_id:
+          type: string
+          format: uuid
+        match_type:
+          type: string
+          enum: [exact, probable, manual]
+        confidence_score:
+          type: string
+          description: Exact NUMERIC(5,2) decimal string (0.00 to 100.00); never float.
+          pattern: '^(100\.00|[0-9]{1,2}\.[0-9]{2})$'
+          example: "85.00"
+        status:
+          type: string
+          enum: [suggested, confirmed, auto_confirmed, rejected]
+        fee_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          example: 0
+        is_credit_card_repayment:
+          type: boolean
+        matched_by_user_id:
+          type: [string, "null"]
+          format: uuid
+        matched_at:
+          type: string
+          format: date-time
+        explanation:
+          $ref: '#/components/schemas/TransferMatchExplanationDTO'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransferMatchPageResponse:
+      type: object
+      required: [items, limit, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransferMatchDTO'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string

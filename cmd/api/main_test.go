@@ -60,6 +60,39 @@ func TestReadyCheck_WhenPoolNil(t *testing.T) {
 	}
 }
 
+func TestVersionedHealthAndReadyWithStage40Headers(t *testing.T) {
+	authCfg := auth.DefaultConfig()
+	router, err := setupRouter(nil, &authCfg)
+	if err != nil {
+		t.Fatalf("setupRouter failed: %v", err)
+	}
+
+	// 1. GET /api/v1/health
+	reqH := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	recH := httptest.NewRecorder()
+	router.ServeHTTP(recH, reqH)
+	if recH.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/health expected 200, got %d", recH.Code)
+	}
+	if recH.Header().Get("X-Request-ID") == "" {
+		t.Error("expected X-Request-ID header from Stage 4.0 middleware")
+	}
+	if recH.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Error("expected X-Content-Type-Options: nosniff")
+	}
+	if recH.Header().Get("X-Frame-Options") != "DENY" {
+		t.Error("expected X-Frame-Options: DENY")
+	}
+
+	// 2. GET /api/v1/ready with nil pool returns 503 safely without typed-nil panic
+	reqR := httptest.NewRequest(http.MethodGet, "/api/v1/ready", nil)
+	recR := httptest.NewRecorder()
+	router.ServeHTTP(recR, reqR)
+	if recR.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/v1/ready with nil pool expected 503, got %d", recR.Code)
+	}
+}
+
 func TestGetDatabaseConnString(t *testing.T) {
 	// 1. Default fallback
 	os.Unsetenv("DATABASE_URL")
