@@ -14,7 +14,10 @@ import (
 
 const maxRegexPatternLength = 255
 
-var isoCurrencyRegexp = regexp.MustCompile(`^[A-Z]{3}$`)
+var (
+	isoCurrencyRegexp = regexp.MustCompile(`^[A-Z]{3}$`)
+	isoMCCRegexp      = regexp.MustCompile(`^[0-9]{4}$`)
+)
 
 // IsValidISO18245MCC verifies that an MCC pointer is present and within the valid ISO 18245 range (1..9999).
 func IsValidISO18245MCC(mcc *int) bool {
@@ -76,6 +79,7 @@ func NormalizeForMatching(raw string) string {
 	}
 
 	s = strings.ToLower(norm.NFKC.String(s))
+	s = strings.ReplaceAll(s, "ё", "е")
 	var b strings.Builder
 	b.Grow(len(s))
 	prevSpace := false
@@ -144,6 +148,10 @@ func ValidateRule(r Rule) error {
 			return fmt.Errorf("%w: match_value cannot be blank for %s", ErrInvalidRule, r.RuleType)
 		}
 	case RuleTypeMCCCode:
+		// Strict ISO 18245 4-digit ASCII format (0001..9999); reject signs, short strings, leading extra zeros, or 0000.
+		if !isoMCCRegexp.MatchString(mv) || mv == "0000" {
+			return fmt.Errorf("%w: MCC code %q must be exactly 4 numeric digits in 0001..9999", ErrInvalidRule, r.MatchValue)
+		}
 		code, err := strconv.Atoi(mv)
 		if err != nil || code < 1 || code > 9999 {
 			return fmt.Errorf("%w: invalid ISO 18245 MCC code %q", ErrInvalidRule, r.MatchValue)
@@ -155,8 +163,12 @@ func ValidateRule(r Rule) error {
 		if len(mv) > maxRegexPatternLength {
 			return fmt.Errorf("%w: regex pattern exceeds maximum length %d", ErrInvalidRule, maxRegexPatternLength)
 		}
-		if _, err := regexp.Compile("(?i)" + mv); err != nil {
+		re, err := regexp.Compile("(?i)" + mv)
+		if err != nil {
 			return fmt.Errorf("%w: invalid description_regex %q: %v", ErrInvalidRule, mv, err)
+		}
+		if re.MatchString("") {
+			return fmt.Errorf("%w: description_regex %q must not match empty strings", ErrInvalidRule, mv)
 		}
 	case RuleTypeAmountRange:
 		if r.MinAmountMinor == nil && r.MaxAmountMinor == nil {

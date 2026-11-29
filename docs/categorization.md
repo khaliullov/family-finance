@@ -9,7 +9,12 @@ Core guarantees:
 - **Manual Category Protection (Defense-in-Depth):**
   1. Engine Tier 0 guard immediately preserves any entry where `category_source = 'manual'`.
   2. SQL persistence executes `UPDATE ... WHERE category_source <> 'manual'`.
-  3. PostgreSQL trigger `trg_accounting_entries_category_guard` (Migration `000026`) automatically marks entries inserted with an explicit `category_id` (e.g., user-categorized staged statement promotions) as `category_source = 'manual'` and blocks `family_worker` from overwriting any manual category at the database level.
+  3. PostgreSQL trigger `trg_accounting_entries_category_guard` (Migrations `000026` & `000027`) automatically marks entries inserted via `family_app` with an explicit `category_id` as `category_source = 'manual'`, blocks `family_worker` from either overwriting OR forging `category_source = 'manual'` on INSERT/UPDATE, and resets stale provenance when `category_id` is cleared to `NULL`.
+- **Rule Ownership & Strict Validation (Stage 3.1 Hardening):**
+  - Personal rules (`scope = 'user'`) can only be updated or deleted by their creator (`ErrRuleForbidden`); optional `account_id` is verified against the family tenant (`ErrAccountNotFound`).
+  - `mcc_code` rules enforce strict 4-digit ASCII format (`^[0-9]{4}$`, excluding `0000`).
+  - `description_regex` rules reject empty-string-matching wildcards (`re.MatchString("") == true`) in addition to RE2 syntax and 255-char bounds.
+  - `NormalizeForMatching` folds Cyrillic `ё` → `е` consistently across rule creation and evaluation.
 - **Zero Floating-Point Money:** Amount range predicates (`min_amount_minor`, `max_amount_minor`) operate exclusively on overflow-safe integer minor units (`absMinorUint64`, safe for `math.MinInt64`), paired with explicit `direction` (`any`, `debit`, `credit`) and exact ISO 4217 `currency` checks (zero implicit FX conversion).
 - **Strict MCC Provenance & Validation:** Both custom `mcc_code` rules and conservative built-in MCC defaults require a valid ISO 18245 MCC (`1..9999`) with trusted provenance (`bank_api` or `statement_file`). Missing, invalid, or untrusted (`unknown`) MCC values are safely ignored.
 - **Explainable Provenance:** Every decision persists `category_source`, `categorized_by_rule_id`, `categorization_reason`, and `categorized_at` on `public.accounting_entries`, and all rule CRUD / manual overrides append immutable records to `public.audit_logs`.

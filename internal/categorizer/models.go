@@ -11,7 +11,9 @@ import (
 var (
 	ErrInvalidRule        = errors.New("invalid categorization rule")
 	ErrRuleNotFound       = errors.New("categorization rule not found")
+	ErrRuleForbidden      = errors.New("forbidden: cannot modify or delete another user's personal rule")
 	ErrCategoryNotFound   = errors.New("category not found")
+	ErrAccountNotFound    = errors.New("account not found")
 	ErrEntryNotFound      = errors.New("accounting entry not found")
 	ErrManualCategoryLock = errors.New("manual category cannot be overwritten automatically")
 )

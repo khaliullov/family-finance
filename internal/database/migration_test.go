@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 26 || dirty {
-		t.Fatalf("expected version 26 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 27 || dirty {
+		t.Fatalf("expected version 27 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -235,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 26 || dirty {
-		t.Fatalf("expected version 26 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 27 || dirty {
+		t.Fatalf("expected version 27 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -4633,5 +4633,238 @@ func TestMigration000026_Stage3CategorizationAndTransferMatching(t *testing.T) {
 	ver, dirty, err := m.Version()
 	if err != nil || ver != 26 || dirty {
 		t.Fatalf("expected clean version 26 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+}
+
+func TestMigration000027_Stage31AuditRemediation(t *testing.T) {
+	ctx := context.Background()
+	dbURL := getTestDatabaseURL()
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("abs migrations dir: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, dbURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	// Start cleanly at v26
+	if err := m.Migrate(26); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to 26 failed: %v", err)
+	}
+
+	adminPool, err := pgxpool.New(ctx, getPGConnString())
+	if err != nil {
+		t.Fatalf("connect admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getAppConnString())
+	if err != nil {
+		t.Fatalf("connect app pool failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, getWorkerConnString())
+	if err != nil {
+		t.Fatalf("connect worker pool failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	famA := "27272727-2727-2727-2727-272727270001"
+	famB := "27272727-2727-2727-2727-272727270002"
+	usrA := "27272727-2727-2727-2727-272727270003"
+	usrB := "27272727-2727-2727-2727-272727270004"
+	catA := "27272727-2727-2727-2727-272727270005"
+	accA1 := "27272727-2727-2727-2727-272727270006"
+	accA2 := "27272727-2727-2727-2727-272727270007"
+	accB1 := "27272727-2727-2727-2727-272727270008"
+	txA1 := "27272727-2727-2727-2727-272727270011"
+	txA2 := "27272727-2727-2727-2727-272727270012"
+	txB1 := "27272727-2727-2727-2727-272727270013"
+	entA1 := "27272727-2727-2727-2727-272727270021"
+	entA2 := "27272727-2727-2727-2727-272727270022"
+	entB1 := "27272727-2727-2727-2727-272727270023"
+
+	// Seed v26 data including a dirty stale provenance row (category_id IS NULL, category_source = 'manual')
+	_, err = adminPool.Exec(ctx, fmt.Sprintf(`
+		DELETE FROM public.families WHERE id IN ('%s', '%s');
+		DELETE FROM public.users WHERE id IN ('%s', '%s');
+		INSERT INTO public.users (id, email, password_hash, first_name) VALUES
+			('%s', 'm27a@test.local', 'hash', 'M27A'),
+			('%s', 'm27b@test.local', 'hash', 'M27B');
+		INSERT INTO public.families (id, name, default_currency) VALUES
+			('%s', 'Fam27A', 'RUB'),
+			('%s', 'Fam27B', 'RUB');
+		INSERT INTO public.family_members (family_id, user_id, role) VALUES
+			('%s', '%s', 'owner'),
+			('%s', '%s', 'owner');
+		INSERT INTO public.categories (id, family_id, name, type) VALUES ('%s', '%s', 'Groceries', 'expense');
+		INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency) VALUES
+			('%s', '%s', '%s', 'A1', 'checking', 'RUB'),
+			('%s', '%s', '%s', 'A2', 'checking', 'RUB'),
+			('%s', '%s', '%s', 'B1', 'checking', 'RUB');
+		INSERT INTO public.bank_transactions (id, family_id, account_id, fingerprint_hash, fingerprint_sequence, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, transaction_time, posted_time, raw_description) VALUES
+			('%s', '%s', '%s', 'm27_fp1', 1, -20000, 'RUB', -20000, 'RUB', 'posted', 'transfer_out', NOW(), NOW(), 'Out'),
+			('%s', '%s', '%s', 'm27_fp2', 1, 20000, 'RUB', 20000, 'RUB', 'posted', 'transfer_in', NOW(), NOW(), 'In'),
+			('%s', '%s', '%s', 'm27_fp3', 1, -30000, 'RUB', -30000, 'RUB', 'posted', 'purchase', NOW(), NOW(), 'B Shop');
+		INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, category_id, category_source, amount_minor, currency, classification, entry_time) VALUES
+			('%s', '%s', '%s', '%s', NULL, 'manual', -20000, 'RUB', 'expense', NOW()),
+			('%s', '%s', '%s', '%s', NULL, 'none', 20000, 'RUB', 'income', NOW()),
+			('%s', '%s', '%s', '%s', NULL, 'none', -30000, 'RUB', 'expense', NOW());
+	`, famA, famB, usrA, usrB, usrA, usrB, famA, famB, famA, usrA, famB, usrB, catA, famA,
+		accA1, famA, usrA, accA2, famA, usrA, accB1, famB, usrB,
+		txA1, famA, accA1, txA2, famA, accA2, txB1, famB, accB1,
+		entA1, famA, txA1, accA1, entA2, famA, txA2, accA2, entB1, famB, txB1, accB1))
+	if err != nil {
+		t.Fatalf("seed v26 data failed: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(ctx, fmt.Sprintf("DELETE FROM public.families WHERE id IN ('%s', '%s'); DELETE FROM public.users WHERE id IN ('%s', '%s');", famA, famB, usrA, usrB))
+	}()
+
+	// 1. Upgrade 26 -> 27
+	if err := m.Migrate(27); err != nil {
+		t.Fatalf("upgrade 26->27 failed: %v", err)
+	}
+
+	// Verify pool security validators pass on v27
+	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
+		t.Fatalf("ValidatePoolSecurity failed on v27: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed on v27: %v", err)
+	}
+
+	// Verify dirty v26 row (category_id IS NULL, category_source='manual') was cleaned to 'none'
+	var cleanedSrc string
+	if err := adminPool.QueryRow(ctx, `SELECT category_source FROM public.accounting_entries WHERE id = $1`, entA1).Scan(&cleanedSrc); err != nil {
+		t.Fatalf("query cleaned category_source failed: %v", err)
+	}
+	if cleanedSrc != "none" {
+		t.Fatalf("expected dirty category_source cleaned to 'none', got %q", cleanedSrc)
+	}
+
+	// FINDING-3.1-001: worker MUST NOT forge category_source = 'manual'
+	err = WithFamilyTx(ctx, workerPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.accounting_entries SET category_id = $1, category_source = 'manual' WHERE id = $2`, catA, entA1)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("FINDING-3.1-001 regression: worker forged category_source='manual'")
+	}
+
+	// Clearing category_id = NULL via family_app resets category_source to 'none'
+	err = WithFamilyTx(ctx, appPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE public.accounting_entries SET category_id = $1, category_source = 'manual' WHERE id = $2`, catA, entA1); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE public.accounting_entries SET category_id = NULL WHERE id = $1`, entA1)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("app category clear failed: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `SELECT category_source FROM public.accounting_entries WHERE id = $1`, entA1).Scan(&cleanedSrc); err != nil || cleanedSrc != "none" {
+		t.Fatalf("expected category_source='none' after clearing category_id, got %q err=%v", cleanedSrc, err)
+	}
+
+	// FINDING-3.1-002: worker MUST NOT forge status='confirmed' or match_type='manual'
+	suggID := uuid.New()
+	err = WithFamilyTx(ctx, workerPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO public.transfer_matches (id, family_id, source_bank_transaction_id, destination_bank_transaction_id, match_type, confidence_score, status) VALUES ($1,$2,$3,$4,'manual',100.00,'confirmed')`, suggID, famA, txA1, txA2)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("FINDING-3.1-002 regression: worker inserted manual/confirmed match")
+	}
+
+	// Worker inserts valid 'suggested' match, then tries to forge 'confirmed' -> MUST FAIL
+	err = WithFamilyTx(ctx, workerPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO public.transfer_matches (id, family_id, source_bank_transaction_id, destination_bank_transaction_id, match_type, confidence_score, status) VALUES ($1,$2,$3,$4,'probable',80.00,'suggested')`, suggID, famA, txA1, txA2)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("worker valid suggested insert failed: %v", err)
+	}
+	err = WithFamilyTx(ctx, workerPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.transfer_matches SET status = 'confirmed' WHERE id = $1`, suggID)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("FINDING-3.1-002 regression: worker forged status='confirmed' on suggested match")
+	}
+
+	// Linking accounting_entry to a 'suggested' match MUST FAIL
+	err = WithFamilyTx(ctx, appPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.accounting_entries SET transfer_match_id = $1 WHERE id = $2`, suggID, entA1)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("FINDING-3.1-002 regression: linked accounting_entry to suggested match")
+	}
+
+	// Confirm match, link entry, then attempt direct SQL reject without unlinking -> MUST FAIL
+	err = WithFamilyTx(ctx, appPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE public.transfer_matches SET status = 'confirmed' WHERE id = $1`, suggID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE public.accounting_entries SET transfer_match_id = $1 WHERE id = $2`, suggID, entA1)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("confirm & link valid match failed: %v", err)
+	}
+	err = WithFamilyTx(ctx, appPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.transfer_matches SET status = 'rejected' WHERE id = $1`, suggID)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("FINDING-3.1-002 regression: rejected match while accounting_entries still linked")
+	}
+
+	// FINDING-3.1-011: v_family_real_expenses enforces security_invoker RLS for family_app
+	var noCtxCnt int
+	if err := appPool.QueryRow(ctx, `SELECT count(*) FROM public.v_family_real_expenses`).Scan(&noCtxCnt); err != nil {
+		t.Fatalf("family_app SELECT v_family_real_expenses failed: %v", err)
+	}
+	if noCtxCnt != 0 {
+		t.Fatalf("v_family_real_expenses bypassed RLS without family context: got %d rows", noCtxCnt)
+	}
+	var famACnt, famBCnt int
+	_ = WithFamilyTx(ctx, appPool, uuid.MustParse(famA), func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM public.v_family_real_expenses`).Scan(&famACnt)
+	})
+	_ = WithFamilyTx(ctx, appPool, uuid.MustParse(famB), func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM public.v_family_real_expenses`).Scan(&famBCnt)
+	})
+	// entA1 is linked to confirmed match -> 0 real expenses for famA; entB1 is unlinked expense -> 1 real expense for famB
+	if famACnt != 0 || famBCnt != 1 {
+		t.Fatalf("v_family_real_expenses RLS/projection mismatch: famA=%d (want 0), famB=%d (want 1)", famACnt, famBCnt)
+	}
+
+	// Clean up test match before downgrade
+	_, _ = adminPool.Exec(ctx, `UPDATE public.accounting_entries SET transfer_match_id = NULL WHERE id = $1; DELETE FROM public.transfer_matches WHERE id = $2;`, entA1, suggID)
+
+	// 2. Downgrade 27 -> 26 and verify clean removal
+	if err := m.Migrate(26); err != nil {
+		t.Fatalf("downgrade 27->26 failed: %v", err)
+	}
+	var leftoverFn int
+	_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname = 'trg_accounting_entries_transfer_match_status_guard'`).Scan(&leftoverFn)
+	if leftoverFn != 0 {
+		t.Fatalf("dirty downgrade 27->26: trg_accounting_entries_transfer_match_status_guard still exists")
+	}
+
+	// 3. Re-upgrade 26 -> 27 and verify clean final state
+	if err := m.Migrate(27); err != nil {
+		t.Fatalf("re-upgrade 26->27 failed: %v", err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 27 || dirty {
+		t.Fatalf("expected clean version 27 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
 	}
 }

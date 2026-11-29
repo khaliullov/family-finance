@@ -464,13 +464,29 @@ func (s *Service) ManualLink(
 			return fmt.Errorf("%w: only posted bank transactions can be linked as transfers", ErrInvalidTransferPair)
 		}
 		if strings.EqualFold(src.OperationType, "refund") || strings.EqualFold(dst.OperationType, "refund") ||
-			strings.EqualFold(src.OperationType, "card_check") || strings.EqualFold(dst.OperationType, "card_check") {
-			return fmt.Errorf("%w: refunds and card checks cannot be linked as transfers", ErrInvalidTransferPair)
+			strings.EqualFold(src.OperationType, "card_check") || strings.EqualFold(dst.OperationType, "card_check") ||
+			strings.EqualFold(src.OperationType, "fee") || strings.EqualFold(dst.OperationType, "fee") ||
+			strings.EqualFold(src.OperationType, "atm_cash") || strings.EqualFold(dst.OperationType, "atm_cash") ||
+			IsCreditCardFeeOrInterest(src) || IsCreditCardFeeOrInterest(dst) {
+			return fmt.Errorf("%w: refunds, fees, ATM cash, and card checks cannot be linked as transfers", ErrInvalidTransferPair)
 		}
 
 		// Canonical account-first lock ordering
 		if err := lockFamilyAccounts(ctx, tx, familyID, []uuid.UUID{src.AccountID, dst.AccountID}); err != nil {
 			return err
+		}
+
+		// Check if this pair was previously rejected so manual override is transparently audited (FINDING-3.1-012)
+		var priorRejected bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM public.transfer_rejections
+				WHERE family_id = $1
+				  AND LEAST(source_bank_transaction_id, destination_bank_transaction_id) = LEAST($2::uuid, $3::uuid)
+				  AND GREATEST(source_bank_transaction_id, destination_bank_transaction_id) = GREATEST($2::uuid, $3::uuid)
+			)
+		`, familyID, src.ID, dst.ID).Scan(&priorRejected); err != nil {
+			return fmt.Errorf("check prior transfer rejections: %w", err)
 		}
 
 		// Ensure neither transaction is already in an active match (either endpoint role)
@@ -513,6 +529,9 @@ func (s *Service) ManualLink(
 		if isCCRepay {
 			evidence = append(evidence, ccEvidence...)
 		}
+		if priorRejected {
+			evidence = append(evidence, "overrides_prior_rejection")
+		}
 
 		txDelta := absDuration(src.TransactionTime, dst.TransactionTime)
 		var postedDeltaSec *int64
@@ -522,20 +541,21 @@ func (s *Service) ManualLink(
 		}
 
 		expl := MatchExplanation{
-			RuleVersion:           matcherRuleVersion,
-			Tier:                  3,
-			Scenario:              "tier3_manual_link",
-			EvidenceCodes:         evidence,
-			Summary:               fmt.Sprintf("Tier 3 manual transfer link confirmed by user (cross_currency=%v)", crossCurrency),
-			TimeDeltaSeconds:      int64(txDelta.Seconds()),
-			PostedDeltaSeconds:    postedDeltaSec,
-			AmountDeltaMinor:      amountDeltaMinor,
-			FeeMinor:              req.FeeMinor,
-			SourceCurrency:        src.AccountCurrency,
-			DestinationCurrency:   dst.AccountCurrency,
-			CrossCurrency:         crossCurrency,
-			IsCreditCardRepayment: isCCRepay,
-			ManualReason:          strings.TrimSpace(req.Reason),
+			RuleVersion:             matcherRuleVersion,
+			Tier:                    3,
+			Scenario:                "tier3_manual_link",
+			EvidenceCodes:           evidence,
+			Summary:                 fmt.Sprintf("Tier 3 manual transfer link confirmed by user (cross_currency=%v)", crossCurrency),
+			TimeDeltaSeconds:        int64(txDelta.Seconds()),
+			PostedDeltaSeconds:      postedDeltaSec,
+			AmountDeltaMinor:        amountDeltaMinor,
+			FeeMinor:                req.FeeMinor,
+			SourceCurrency:          src.AccountCurrency,
+			DestinationCurrency:     dst.AccountCurrency,
+			CrossCurrency:           crossCurrency,
+			IsCreditCardRepayment:   isCCRepay,
+			OverridesPriorRejection: priorRejected,
+			ManualReason:            strings.TrimSpace(req.Reason),
 		}
 		explBytes, err := json.Marshal(expl)
 		if err != nil {
@@ -588,6 +608,7 @@ func (s *Service) ManualLink(
 			"fee_minor":                       result.FeeMinor,
 			"is_credit_card_repayment":        result.IsCreditCardRepayment,
 			"cross_currency":                  crossCurrency,
+			"overrides_prior_rejection":       priorRejected,
 			"reason":                          strings.TrimSpace(req.Reason),
 		})
 		if _, err := tx.Exec(ctx, `

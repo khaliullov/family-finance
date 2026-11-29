@@ -101,11 +101,14 @@ func (c Config) normalized() Config {
 
 // maxFeeMinor computes max(fixedCapForCurrency, floor(destMinor * FeePercentageBps / 10000))
 // using overflow-safe 128-bit integer arithmetic (zero floats).
+// Fail-closed currency policy (FINDING-3.1-006): unsupported currencies NOT explicitly
+// configured in CurrencyFixedFeeCaps receive 0 fee variance (exact amount match required).
 func (c Config) maxFeeMinor(currency string, destMinor uint64) uint64 {
-	var fixedCap uint64
-	if capVal, ok := c.CurrencyFixedFeeCaps[strings.ToUpper(strings.TrimSpace(currency))]; ok && capVal > 0 {
-		fixedCap = uint64(capVal)
+	capVal, ok := c.CurrencyFixedFeeCaps[strings.ToUpper(strings.TrimSpace(currency))]
+	if !ok || capVal <= 0 {
+		return 0
 	}
+	fixedCap := uint64(capVal)
 	pctCap := mulDivFloorUint64(destMinor, uint64(c.FeePercentageBps), 10000)
 	if pctCap > fixedCap {
 		return pctCap
@@ -185,6 +188,7 @@ type MatchExplanation struct {
 	CrossCurrency           bool     `json:"cross_currency"`
 	IsCreditCardRepayment   bool     `json:"is_credit_card_repayment"`
 	AmbiguousCandidateCount int      `json:"ambiguous_candidate_count,omitempty"`
+	OverridesPriorRejection bool     `json:"overrides_prior_rejection,omitempty"`
 	ManualReason            string   `json:"manual_reason,omitempty"`
 }
 

@@ -96,6 +96,26 @@ func (s *Service) CreateRule(
 			return ErrCategoryNotFound
 		}
 
+		// Verify optional account_id belongs to this family
+		if rule.AccountID != nil {
+			var accExists bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
+			`, familyID, *rule.AccountID).Scan(&accExists); err != nil {
+				return fmt.Errorf("verify account: %w", err)
+			}
+			if !accExists {
+				return ErrAccountNotFound
+			}
+		}
+
+		// Canonical account-first lock order when retroactive reprocessing will mutate entries
+		if req.ApplyRetroactively {
+			if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+				return err
+			}
+		}
+
 		err := tx.QueryRow(ctx, `
 			INSERT INTO public.categorization_rules (
 				id, family_id, created_by_user_id, category_id,
@@ -212,23 +232,48 @@ func (s *Service) UpdateRule(
 			return ErrCategoryNotFound
 		}
 
+		// Verify optional account_id belongs to this family
+		if candidate.AccountID != nil {
+			var accExists bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
+			`, familyID, *candidate.AccountID).Scan(&accExists); err != nil {
+				return fmt.Errorf("verify account: %w", err)
+			}
+			if !accExists {
+				return ErrAccountNotFound
+			}
+		}
+
+		// Canonical account-first lock order before locking categorization_rules when reprocessing
+		if req.ApplyRetroactively {
+			if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+				return err
+			}
+		}
+
 		var oldCategoryID uuid.UUID
 		var oldPriority int
 		var oldMatchValue string
+		var oldScope string
 		var oldActive bool
 		err := tx.QueryRow(ctx, `
-			SELECT created_by_user_id, category_id, priority, match_value, is_active, created_at
+			SELECT created_by_user_id, category_id, priority, scope, match_value, is_active, created_at
 			FROM public.categorization_rules
 			WHERE family_id = $1 AND id = $2
 			FOR UPDATE
 		`, familyID, ruleID).Scan(
-			&candidate.CreatedByUserID, &oldCategoryID, &oldPriority, &oldMatchValue, &oldActive, &candidate.CreatedAt,
+			&candidate.CreatedByUserID, &oldCategoryID, &oldPriority, &oldScope, &oldMatchValue, &oldActive, &candidate.CreatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrRuleNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("lock categorization rule: %w", err)
+		}
+		// Enforce personal user-scoped rule ownership: another family member cannot hijack or alter it.
+		if oldScope == string(RuleScopeUser) && candidate.CreatedByUserID != userID {
+			return ErrRuleForbidden
 		}
 
 		err = tx.QueryRow(ctx, `
@@ -306,6 +351,24 @@ func (s *Service) DeleteRule(ctx context.Context, familyID, userID, ruleID uuid.
 	}
 
 	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		var creatorID uuid.UUID
+		var ruleScope string
+		err := tx.QueryRow(ctx, `
+			SELECT created_by_user_id, scope
+			FROM public.categorization_rules
+			WHERE family_id = $1 AND id = $2
+			FOR UPDATE
+		`, familyID, ruleID).Scan(&creatorID, &ruleScope)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRuleNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock categorization rule for delete: %w", err)
+		}
+		if ruleScope == string(RuleScopeUser) && creatorID != userID {
+			return ErrRuleForbidden
+		}
+
 		cmdTag, err := tx.Exec(ctx, `
 			DELETE FROM public.categorization_rules
 			WHERE family_id = $1 AND id = $2

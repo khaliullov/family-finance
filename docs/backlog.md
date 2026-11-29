@@ -294,7 +294,7 @@ This backlog defines the sequential, test-driven implementation plan for **Famil
 ## Stage 3: Categorization Engine & Conservative Transfer Matcher
 
 > **Objective:** Deliver automated classification rules and pairing of internal account movements and credit card repayments with zero false positives.
-> **Schema Migration:** [`migrations/000026_stage3_categorization_and_transfer_matching.up.sql`](file:///Volumes/work/work/go/family-finance/migrations/000026_stage3_categorization_and_transfer_matching.up.sql) / [`.down.sql`](file:///Volumes/work/work/go/family-finance/migrations/000026_stage3_categorization_and_transfer_matching.down.sql) (version `26`, `dirty = false`; zero `SECURITY DEFINER`, zero `BYPASSRLS`, zero RLS policy drift).
+> **Schema Migrations:** [`migrations/000026_stage3_categorization_and_transfer_matching.up.sql`](file:///Volumes/work/work/go/family-finance/migrations/000026_stage3_categorization_and_transfer_matching.up.sql) & [`migrations/000027_stage3_1_audit_remediation.up.sql`](file:///Volumes/work/work/go/family-finance/migrations/000027_stage3_1_audit_remediation.up.sql) (version `27`, `dirty = false`; `security_invoker = true` RLS views; zero `SECURITY DEFINER`, zero `BYPASSRLS`, zero RLS policy drift; Stage 3.1 audit report: [`docs/audits/STAGE_3_1_INDEPENDENT_AUDIT.md`](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_3_1_INDEPENDENT_AUDIT.md)).
 
 ### Task 3.1: Deterministic Categorization Rule Engine [IMPLEMENTED & VERIFIED]
 - **Scope:** Evaluate incoming accounting entries against the ordered rule hierarchy:
