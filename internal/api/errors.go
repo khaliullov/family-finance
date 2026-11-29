@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/khaliullov/family-finance/internal/account"
+	"github.com/khaliullov/family-finance/internal/analytics"
 	"github.com/khaliullov/family-finance/internal/api/httpx"
 	"github.com/khaliullov/family-finance/internal/auth"
 	"github.com/khaliullov/family-finance/internal/categorizer"
@@ -122,7 +123,8 @@ func MapDomainError(err error) Problem {
 		errors.Is(err, categorizer.ErrAccountNotFound),
 		errors.Is(err, categorizer.ErrEntryNotFound),
 		errors.Is(err, transfermatch.ErrMatchNotFound),
-		errors.Is(err, transfermatch.ErrTransactionNotFound):
+		errors.Is(err, transfermatch.ErrTransactionNotFound),
+		errors.Is(err, analytics.ErrTransactionNotFound):
 		return NotFound("requested resource was not found").Problem
 
 	// Conflicts & state-transition violations
@@ -154,8 +156,11 @@ func MapDomainError(err error) Problem {
 		return UnprocessableEntity(safeSemanticMessage(err)).Problem
 
 	// Context timeouts / dependency unavailability
-	case errors.Is(err, context.DeadlineExceeded):
-		return ServiceUnavailable("request timed out waiting for dependency").Problem
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, analytics.ErrServiceUnavailable):
+		return ServiceUnavailable("request timed out or dependency is temporarily unavailable").Problem
+	case errors.Is(err, analytics.ErrArithmeticOverflow):
+		return UnprocessableEntity("monetary aggregation overflow").Problem
 	}
 
 	// Safe SQLSTATE mapping without leaking internal SQL details

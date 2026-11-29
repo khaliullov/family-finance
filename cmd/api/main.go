@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khaliullov/family-finance/internal/account"
+	"github.com/khaliullov/family-finance/internal/analytics"
 	"github.com/khaliullov/family-finance/internal/api"
 	"github.com/khaliullov/family-finance/internal/auth"
 	"github.com/khaliullov/family-finance/internal/categorizer"
@@ -383,7 +384,7 @@ func setupRouter(pool *pgxpool.Pool, authCfg *auth.Config, opts ...RouterOptions
 	statementSvc := statement.NewService(pool, statementCryptoKey, statementParsers)
 	statementHandler := statement.NewHandler(statementSvc)
 
-	// 5. Stage 4.0 Versioned API Foundation Routes (Health/Readiness + Read-Only Stage 3 Surfaces)
+	// 5. Stage 4.0 & 4.2 Versioned API Routes (Health/Readiness + Read-Only Financial & Analytics Surfaces)
 	var pinger api.DBPinger
 	if pool != nil {
 		pinger = pool
@@ -393,10 +394,15 @@ func setupRouter(pool *pgxpool.Pool, authCfg *auth.Config, opts ...RouterOptions
 	transferMatchSvc := transfermatch.NewService(pool, transfermatch.DefaultConfig())
 	v1Handler := api.NewHandler(pinger, categoryReader, categorizerSvc, transferMatchSvc)
 
+	analyticsSvc := analytics.NewService(pool)
+	cursorCodec := api.NewSignedCursorCodec(authCfg.JWTSecret)
+	readHandler := api.NewReadHandler(analyticsSvc, cursorCodec)
+
 	// 6. Register Domain Routes Protected by AuthMiddleware
 	authMw := auth.AuthMiddleware(jwtMgr, authRepo)
 
 	v1Handler.RegisterRoutes(mux, authMw)
+	readHandler.RegisterRoutes(mux, authMw)
 	authHandler.RegisterRoutes(mux, authMw)
 	accountHandler.RegisterRoutes(mux, authMw)
 	transactionHandler.RegisterRoutes(mux, authMw)

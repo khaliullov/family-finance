@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Family Finance REST API (Implemented v1 Surface)
-  version: 1.0.0-stage4.0
+  version: 1.2.0-stage4.2
   description: >
     Authoritative OpenAPI 3.1 specification for currently implemented /api/v1 endpoints in Family Finance.
     All monetary values are represented as signed 64-bit integer minor units (e.g. kopeks, cents) with an
@@ -456,6 +456,473 @@ paths:
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  # =========================================================================
+  # Read-Only Transactions, Transfers & Analytics (Stage 4.2)
+  # =========================================================================
+  /transactions:
+    get:
+      summary: List family transactions (bank-backed and manual) with signed keyset pagination
+      description: >
+        Returns a deterministic, tenant-scoped list of TransactionView records ordered by
+        (transaction_time DESC, view_id DESC). Uses HMAC-signed keyset cursors bound to family_id,
+        sort key, and normalized filter parameters. Unsupported query parameters and GET bodies
+        are strictly rejected with 400 Bad Request. Timestamps are UTC RFC3339 (inclusive bounds,
+        maximum 366-day span).
+      operationId: listTransactionsV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: category_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, posted, cancelled]
+        - name: type
+          in: query
+          required: false
+          description: Bank operation_type or accounting classification
+          schema:
+            type: string
+            enum:
+              - purchase
+              - refund
+              - transfer_out
+              - transfer_in
+              - atm_cash
+              - fee
+              - card_check
+              - expense
+              - income
+              - transfer
+              - debt_repayment
+              - excluded
+        - name: from
+          in: query
+          required: false
+          description: Inclusive UTC RFC3339 start timestamp
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          description: Inclusive UTC RFC3339 end timestamp (max 366 days after from)
+          schema:
+            type: string
+            format: date-time
+        - name: min_amount
+          in: query
+          required: false
+          description: Minimum signed integer minor-unit amount
+          schema:
+            type: integer
+            format: int64
+        - name: max_amount
+          in: query
+          required: false
+          description: Maximum signed integer minor-unit amount
+          schema:
+            type: integer
+            format: int64
+        - name: search
+          in: query
+          required: false
+          description: Literal substring filter on merchant_name, description, or user_comment (max 100 chars)
+          schema:
+            type: string
+            maxLength: 100
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Keyset-paginated list of TransactionView items
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionViewPageResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transactions/{id}:
+    get:
+      summary: Get full TransactionView details including all split sibling entries
+      description: >
+        Resolves bt:<uuid>, manual:<uuid>, or a raw UUID (matching bank_transactions.id or
+        accounting_entries.id). Cross-family IDs return 404 Not Found without existence disclosure.
+      operationId: getTransactionDetailV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: id
+          in: path
+          required: true
+          description: Non-nil UUID, bt:<uuid>, or manual:<uuid>
+          schema:
+            type: string
+            example: "bt:00000000-0000-4000-8000-000000000001"
+      responses:
+        '200':
+          description: Full TransactionView with safe account metadata and split entries
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionViewDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transfers:
+    get:
+      summary: List family transfers (paired transfer matches and optional unmatched one-sided transfers)
+      description: >
+        Returns keyset-paginated transfer records ordered by (event_time DESC, record_kind ASC, id DESC)
+        without duplicate rows. Paired matches expose both source_leg and destination_leg; one-sided
+        unmatched transfers (when status=unmatched or include_unmatched=true) expose only the present leg
+        with the counterpart leg set to null.
+      operationId: listTransfersV1
+      tags: [Transfers]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [suggested, confirmed, auto_confirmed, rejected, unmatched]
+        - name: match_type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [exact, probable, manual]
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: is_credit_card_repayment
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: include_unmatched
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Keyset-paginated list of transfers
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferPageResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /analytics/summary:
+    get:
+      summary: Get reconciled per-currency financial summary for a UTC period
+      description: >
+        Aggregates posted and manual accounting entries per currency without cross-currency merging.
+        Confirmed/auto-confirmed internal transfers and pending/cancelled holds are excluded, reconciling
+        exactly with public.v_family_real_expenses. Expenses are signed negative (refunds net naturally);
+        net_cashflow_minor = total_income_minor + total_expense_minor.
+      operationId: getAnalyticsSummaryV1
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: from
+          in: query
+          required: false
+          description: Inclusive UTC RFC3339 start (must be paired with to; defaults to last 30 UTC days; max 366 days)
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          description: Inclusive UTC RFC3339 end (must be paired with from)
+          schema:
+            type: string
+            format: date-time
+        - name: currency
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[A-Z]{3}$'
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - name: compare_previous
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Per-currency financial summary
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsSummaryResponseDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /analytics/cashflow:
+    get:
+      summary: Get UTC time-series cashflow buckets grouped per currency
+      operationId: getAnalyticsCashflowV1
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: granularity
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [day, week, month]
+            default: month
+        - name: currency
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[A-Z]{3}$'
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Per-currency UTC cashflow series
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsCashflowResponseDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /analytics/categories:
+    get:
+      summary: Get reconciled leaf-category expense and income breakdown per currency
+      description: >
+        Aggregates by leaf category_id (with explicit Uncategorized bucket for NULL category_id) to
+        prevent parent/child double-counting. Share percentages are computed in integer basis points
+        (share_bps 0..10000) and exact decimal strings (share_percent), returning 0 / "0.00" on zero denominators.
+      operationId: getAnalyticsCategoriesV1
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [expense, income]
+        - name: currency
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[A-Z]{3}$'
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Per-currency category breakdown
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsCategoriesResponseDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /analytics/accounts:
+    get:
+      summary: Get account-level period movement separated from epistemic account balances
+      operationId: getAnalyticsAccountsV1
+      tags: [Analytics]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: currency
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[A-Z]{3}$'
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: include_archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Account aggregates and per-currency totals
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsAccountsResponseDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
           $ref: '#/components/responses/ProblemDetails'
 
   # =========================================================================
@@ -1427,3 +1894,631 @@ components:
           type: boolean
         next_cursor:
           type: string
+
+    SafeAccountRef:
+      type: object
+      required: [id, name, type, currency, is_archived]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        type:
+          type: string
+          enum: [checking, credit_card, savings, deposit, cash]
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        is_archived:
+          type: boolean
+
+    SafeCategoryRef:
+      type: object
+      required: [id, name, type]
+      properties:
+        id:
+          type: string
+          format: uuid
+        parent_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+        type:
+          type: string
+          enum: [expense, income, transfer]
+        icon:
+          type: [string, "null"]
+        color:
+          type: [string, "null"]
+
+    TransactionEntryDTO:
+      type: object
+      required: [id, account_id, amount_minor, currency, classification, beneficiary_type, category, category_source, is_split, is_manual, entry_time, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        classification:
+          type: string
+          enum: [expense, income, transfer, debt_repayment, excluded]
+        beneficiary_type:
+          type: string
+          enum: [household, partner_a, partner_b, child, other]
+        payer_user_id:
+          type: [string, "null"]
+          format: uuid
+        category:
+          oneOf:
+            - $ref: '#/components/schemas/SafeCategoryRef'
+            - type: "null"
+        category_source:
+          type: string
+          enum: [none, manual, rule, mcc_default, keyword, fallback]
+        categorized_by_rule_id:
+          type: [string, "null"]
+          format: uuid
+        categorization_reason:
+          type: [string, "null"]
+        categorized_at:
+          type: [string, "null"]
+          format: date-time
+        transfer_match_id:
+          type: [string, "null"]
+          format: uuid
+        transfer_match_status:
+          type: [string, "null"]
+          enum: [suggested, confirmed, auto_confirmed, rejected, null]
+        user_comment:
+          type: [string, "null"]
+        is_split:
+          type: boolean
+        is_manual:
+          type: boolean
+        entry_time:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransactionViewDTO:
+      type: object
+      required: [view_id, id, source, account, amount_minor, currency, booking_status, operation_type, transaction_time, description, is_split, entries, created_at, updated_at]
+      properties:
+        view_id:
+          type: string
+          example: "bt:00000000-0000-4000-8000-000000000001"
+        id:
+          type: string
+          format: uuid
+        source:
+          type: string
+          enum: [bank, manual]
+        account:
+          $ref: '#/components/schemas/SafeAccountRef'
+        card_id:
+          type: [string, "null"]
+          format: uuid
+        amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        original_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        original_currency:
+          type: [string, "null"]
+          pattern: '^[A-Z]{3}$'
+        booking_status:
+          type: string
+          enum: [pending, posted, cancelled]
+        operation_type:
+          type: string
+        transaction_time:
+          type: string
+          format: date-time
+        posted_time:
+          type: [string, "null"]
+          format: date-time
+        merchant_name:
+          type: [string, "null"]
+        description:
+          type: string
+        mcc:
+          type: [integer, "null"]
+        bank_category:
+          type: [string, "null"]
+        related_bank_transaction_id:
+          type: [string, "null"]
+          format: uuid
+        is_split:
+          type: boolean
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransactionEntryDTO'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransactionViewPageResponse:
+      type: object
+      required: [items, limit, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransactionViewDTO'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+
+    TransferLegDTO:
+      type: object
+      required: [bank_transaction_id, account, amount_minor, currency, operation_type, booking_status, transaction_time, description]
+      properties:
+        bank_transaction_id:
+          type: string
+          format: uuid
+        account:
+          $ref: '#/components/schemas/SafeAccountRef'
+        amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        operation_type:
+          type: string
+        booking_status:
+          type: string
+          enum: [pending, posted, cancelled]
+        transaction_time:
+          type: string
+          format: date-time
+        posted_time:
+          type: [string, "null"]
+          format: date-time
+        merchant_name:
+          type: [string, "null"]
+        description:
+          type: string
+
+    TransferItemDTO:
+      type: object
+      required: [id, record_kind, status, fee_minor, is_credit_card_repayment, is_one_sided, source_leg, destination_leg, event_time, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        record_kind:
+          type: string
+          enum: [match, unmatched]
+        status:
+          type: string
+          enum: [suggested, confirmed, auto_confirmed, rejected, unmatched]
+        match_type:
+          type: [string, "null"]
+          enum: [exact, probable, manual, null]
+        confidence_score:
+          type: [string, "null"]
+          pattern: '^(100\.00|[0-9]{1,2}\.[0-9]{2})$'
+        fee_minor:
+          type: integer
+          format: int64
+          minimum: 0
+        is_credit_card_repayment:
+          type: boolean
+        is_one_sided:
+          type: boolean
+        source_leg:
+          oneOf:
+            - $ref: '#/components/schemas/TransferLegDTO'
+            - type: "null"
+        destination_leg:
+          oneOf:
+            - $ref: '#/components/schemas/TransferLegDTO'
+            - type: "null"
+        explanation:
+          $ref: '#/components/schemas/TransferMatchExplanationDTO'
+        event_time:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransferPageResponse:
+      type: object
+      required: [items, limit, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransferItemDTO'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+
+    PeriodComparisonDTO:
+      type: object
+      required: [from, to, total_income_minor, total_expense_minor, net_cashflow_minor, income_delta_minor, expense_delta_minor, net_cashflow_delta_minor, transaction_count, entry_count]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        total_income_minor:
+          type: integer
+          format: int64
+        total_expense_minor:
+          type: integer
+          format: int64
+        net_cashflow_minor:
+          type: integer
+          format: int64
+        income_delta_minor:
+          type: integer
+          format: int64
+        expense_delta_minor:
+          type: integer
+          format: int64
+        net_cashflow_delta_minor:
+          type: integer
+          format: int64
+        transaction_count:
+          type: integer
+          format: int64
+        entry_count:
+          type: integer
+          format: int64
+
+    SummaryCurrencyDTO:
+      type: object
+      required: [currency, total_income_minor, total_expense_minor, net_cashflow_minor, transaction_count, entry_count, confirmed_transfer_out_minor, confirmed_transfer_count, pending_excluded_count]
+      properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        total_income_minor:
+          type: integer
+          format: int64
+        total_expense_minor:
+          type: integer
+          format: int64
+        net_cashflow_minor:
+          type: integer
+          format: int64
+        transaction_count:
+          type: integer
+          format: int64
+        entry_count:
+          type: integer
+          format: int64
+        confirmed_transfer_out_minor:
+          type: integer
+          format: int64
+        confirmed_transfer_count:
+          type: integer
+          format: int64
+        pending_excluded_count:
+          type: integer
+          format: int64
+        comparison:
+          $ref: '#/components/schemas/PeriodComparisonDTO'
+
+    AnalyticsSummaryResponseDTO:
+      type: object
+      required: [from, to, timezone, include_archived, transfers_excluded, pending_excluded, currencies]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+          enum: [UTC]
+        include_archived:
+          type: boolean
+        transfers_excluded:
+          type: boolean
+        pending_excluded:
+          type: boolean
+        currencies:
+          type: array
+          items:
+            $ref: '#/components/schemas/SummaryCurrencyDTO'
+
+    CashflowBucketDTO:
+      type: object
+      required: [bucket_start, bucket_end, income_minor, expense_minor, net_cashflow_minor, transaction_count, entry_count]
+      properties:
+        bucket_start:
+          type: string
+          format: date-time
+        bucket_end:
+          type: string
+          format: date-time
+        income_minor:
+          type: integer
+          format: int64
+        expense_minor:
+          type: integer
+          format: int64
+        net_cashflow_minor:
+          type: integer
+          format: int64
+        transaction_count:
+          type: integer
+          format: int64
+        entry_count:
+          type: integer
+          format: int64
+
+    CashflowCurrencyDTO:
+      type: object
+      required: [currency, total_income_minor, total_expense_minor, net_cashflow_minor, buckets]
+      properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        total_income_minor:
+          type: integer
+          format: int64
+        total_expense_minor:
+          type: integer
+          format: int64
+        net_cashflow_minor:
+          type: integer
+          format: int64
+        buckets:
+          type: array
+          items:
+            $ref: '#/components/schemas/CashflowBucketDTO'
+
+    AnalyticsCashflowResponseDTO:
+      type: object
+      required: [from, to, timezone, granularity, include_archived, transfers_excluded, pending_excluded, currencies]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+          enum: [UTC]
+        granularity:
+          type: string
+          enum: [day, week, month]
+        include_archived:
+          type: boolean
+        transfers_excluded:
+          type: boolean
+        pending_excluded:
+          type: boolean
+        currencies:
+          type: array
+          items:
+            $ref: '#/components/schemas/CashflowCurrencyDTO'
+
+    CategoryBreakdownItemDTO:
+      type: object
+      required: [category_id, category_name, is_uncategorized, classification, total_amount_minor, transaction_count, entry_count, share_bps, share_percent]
+      properties:
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        parent_category_id:
+          type: [string, "null"]
+          format: uuid
+        category_name:
+          type: string
+        category_icon:
+          type: [string, "null"]
+        category_color:
+          type: [string, "null"]
+        is_uncategorized:
+          type: boolean
+        classification:
+          type: string
+          enum: [expense, income]
+        total_amount_minor:
+          type: integer
+          format: int64
+        transaction_count:
+          type: integer
+          format: int64
+        entry_count:
+          type: integer
+          format: int64
+        share_bps:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 10000
+        share_percent:
+          type: string
+          pattern: '^(100\.00|[0-9]{1,2}\.[0-9]{2})$'
+
+    CategoryBreakdownCurrencyDTO:
+      type: object
+      required: [currency, total_expense_minor, total_income_minor, expenses, income]
+      properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        total_expense_minor:
+          type: integer
+          format: int64
+        total_income_minor:
+          type: integer
+          format: int64
+        expenses:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategoryBreakdownItemDTO'
+        income:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategoryBreakdownItemDTO'
+
+    AnalyticsCategoriesResponseDTO:
+      type: object
+      required: [from, to, timezone, include_archived, transfers_excluded, pending_excluded, currencies]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+          enum: [UTC]
+        include_archived:
+          type: boolean
+        transfers_excluded:
+          type: boolean
+        pending_excluded:
+          type: boolean
+        currencies:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategoryBreakdownCurrencyDTO'
+
+    AccountAggregateDTO:
+      type: object
+      required: [account, period_income_minor, period_expense_minor, period_net_movement_minor, period_transfer_in_minor, period_transfer_out_minor, transaction_count, entry_count, current_balance_minor, current_balance_state, debt_balance_minor, debt_balance_state]
+      properties:
+        account:
+          $ref: '#/components/schemas/SafeAccountRef'
+        period_income_minor:
+          type: integer
+          format: int64
+        period_expense_minor:
+          type: integer
+          format: int64
+        period_net_movement_minor:
+          type: integer
+          format: int64
+        period_transfer_in_minor:
+          type: integer
+          format: int64
+        period_transfer_out_minor:
+          type: integer
+          format: int64
+        transaction_count:
+          type: integer
+          format: int64
+        entry_count:
+          type: integer
+          format: int64
+        current_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        current_balance_state:
+          type: string
+          enum: [known, unknown]
+        debt_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        debt_balance_state:
+          type: string
+          enum: [known, unknown]
+        balance_updated_at:
+          type: [string, "null"]
+          format: date-time
+        balance_source:
+          type: [string, "null"]
+
+    AccountCurrencySummaryDTO:
+      type: object
+      required: [currency, account_count, period_income_minor, period_expense_minor, period_net_movement_minor, known_assets_minor, known_debt_minor, known_net_worth_minor, unknown_balance_count]
+      properties:
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        account_count:
+          type: integer
+        period_income_minor:
+          type: integer
+          format: int64
+        period_expense_minor:
+          type: integer
+          format: int64
+        period_net_movement_minor:
+          type: integer
+          format: int64
+        known_assets_minor:
+          type: integer
+          format: int64
+        known_debt_minor:
+          type: integer
+          format: int64
+        known_net_worth_minor:
+          type: integer
+          format: int64
+        unknown_balance_count:
+          type: integer
+
+    AnalyticsAccountsResponseDTO:
+      type: object
+      required: [from, to, timezone, include_archived, accounts, currency_totals]
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        timezone:
+          type: string
+          enum: [UTC]
+        include_archived:
+          type: boolean
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountAggregateDTO'
+        currency_totals:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountCurrencySummaryDTO'

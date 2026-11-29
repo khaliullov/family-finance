@@ -59,6 +59,13 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 		"  /categories:",
 		"  /rules:",
 		"  /transfers/suggested:",
+		"  /transactions:",
+		"  /transactions/{id}:",
+		"  /transfers:",
+		"  /analytics/summary:",
+		"  /analytics/cashflow:",
+		"  /analytics/categories:",
+		"  /analytics/accounts:",
 		"  /connections:",
 		"  /imports:",
 	}
@@ -70,9 +77,6 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 
 	// 3. Deferred / unimplemented endpoints must NOT be speculatively listed in v1.yaml
 	deferredPaths := []string{
-		"  /transactions:",
-		"  /analytics/summary:",
-		"  /analytics/categories:",
 		"  /families/members:",
 		"  /transfers/manual-link:",
 		"  /transfers/{match_id}/confirm:",
@@ -84,11 +88,11 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 		}
 	}
 
-	// 4. Strict no-float policy on monetary and confidence_score fields
+	// 4. Strict no-float policy on monetary, confidence_score, and share_percent fields
 	lines := strings.Split(spec, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasSuffix(trimmed, "_minor:") || trimmed == "confidence_score:" {
+		if strings.HasSuffix(trimmed, "_minor:") || trimmed == "confidence_score:" || trimmed == "share_percent:" {
 			windowEnd := i + 5
 			if windowEnd > len(lines) {
 				windowEnd = len(lines)
