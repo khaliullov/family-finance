@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 27 || dirty {
-		t.Fatalf("expected version 27 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 28 || dirty {
+		t.Fatalf("expected version 28 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -157,7 +157,7 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 		"audit_logs", "worker_jobs", "user_sessions", "reconciliation_discrepancies",
 		"bank_auth_attempts", "bank_validation_reports", "bank_initial_import_approvals",
 		"statement_documents", "statement_import_batches", "staged_bank_transactions", "statement_reconciliation_overrides",
-		"bank_transaction_fingerprint_aliases", "staged_lifecycle_overrides",
+		"bank_transaction_fingerprint_aliases", "staged_lifecycle_overrides", "idempotency_keys",
 	}
 	for _, tbl := range expectedTables {
 		var count int
@@ -235,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 27 || dirty {
-		t.Fatalf("expected version 27 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 28 || dirty {
+		t.Fatalf("expected version 28 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -4520,13 +4520,13 @@ func TestMigration000026_Stage3CategorizationAndTransferMatching(t *testing.T) {
 	if err := m.Migrate(26); err != nil {
 		t.Fatalf("upgrade 25->26 failed: %v", err)
 	}
+	defer func() {
+		_ = m.Up()
+	}()
 
-	// Verify pool security validators pass on v26 (no RLS drift, no superuser/bypass)
-	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
-		t.Fatalf("ValidatePoolSecurity failed on v26: %v", err)
-	}
-	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed on v26: %v", err)
+	// Fail-closed startup validator must detect that v28 idempotency_keys table is missing at v26
+	if err := ValidatePoolSecurity(ctx, appPool); err == nil {
+		t.Fatalf("expected ValidatePoolSecurity to fail closed on v26 (missing v28 idempotency_keys)")
 	}
 
 	// Verify pre-existing categorized entry was backfilled to category_source = 'manual'
@@ -4730,13 +4730,13 @@ func TestMigration000027_Stage31AuditRemediation(t *testing.T) {
 	if err := m.Migrate(27); err != nil {
 		t.Fatalf("upgrade 26->27 failed: %v", err)
 	}
+	defer func() {
+		_ = m.Up()
+	}()
 
-	// Verify pool security validators pass on v27
-	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
-		t.Fatalf("ValidatePoolSecurity failed on v27: %v", err)
-	}
-	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed on v27: %v", err)
+	// Fail-closed startup validator must detect that v28 idempotency_keys table is missing at v27
+	if err := ValidatePoolSecurity(ctx, appPool); err == nil {
+		t.Fatalf("expected ValidatePoolSecurity to fail closed on v27 (missing v28 idempotency_keys)")
 	}
 
 	// Verify dirty v26 row (category_id IS NULL, category_source='manual') was cleaned to 'none'
@@ -4866,5 +4866,309 @@ func TestMigration000027_Stage31AuditRemediation(t *testing.T) {
 	ver, dirty, err := m.Version()
 	if err != nil || ver != 27 || dirty {
 		t.Fatalf("expected clean version 27 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+}
+
+func TestMigration000028_Stage43IdempotencyAndCategoryArchive(t *testing.T) {
+	ctx := context.Background()
+	dbURL := getTestDatabaseURL()
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("abs migrations dir: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, dbURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	// Start cleanly at v27
+	if err := m.Migrate(27); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("migrate to 27 failed: %v", err)
+	}
+	defer func() {
+		_ = m.Up()
+	}()
+
+	adminPool, err := pgxpool.New(ctx, getPGConnString())
+	if err != nil {
+		t.Fatalf("connect admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getAppConnString())
+	if err != nil {
+		t.Fatalf("connect app pool failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, getWorkerConnString())
+	if err != nil {
+		t.Fatalf("connect worker pool failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	famA := "28282828-2828-2828-2828-282828280001"
+	famB := "28282828-2828-2828-2828-282828280002"
+	usrA := "28282828-2828-2828-2828-282828280003"
+	usrB := "28282828-2828-2828-2828-282828280004"
+	catA := "28282828-2828-2828-2828-282828280005"
+	catChildA := "28282828-2828-2828-2828-282828280006"
+	accA := "28282828-2828-2828-2828-282828280007"
+	entA := "28282828-2828-2828-2828-282828280008"
+	ruleA := "28282828-2828-2828-2828-282828280009"
+
+	// Seed existing v27 data before upgrading to v28
+	_, err = adminPool.Exec(ctx, fmt.Sprintf(`
+		DELETE FROM public.families WHERE id IN ('%s', '%s');
+		DELETE FROM public.users WHERE id IN ('%s', '%s');
+		INSERT INTO public.users (id, email, password_hash, first_name) VALUES
+			('%s', 'm28a@test.local', 'hash', 'M28A'),
+			('%s', 'm28b@test.local', 'hash', 'M28B');
+		INSERT INTO public.families (id, name, default_currency) VALUES
+			('%s', 'Fam28A', 'RUB'),
+			('%s', 'Fam28B', 'RUB');
+		INSERT INTO public.family_members (family_id, user_id, role) VALUES
+			('%s', '%s', 'owner'),
+			('%s', '%s', 'owner');
+		INSERT INTO public.categories (id, family_id, name, type) VALUES
+			('%s', '%s', 'ParentCat28', 'expense');
+		INSERT INTO public.categories (id, family_id, parent_id, name, type) VALUES
+			('%s', '%s', '%s', 'ChildCat28', 'expense');
+		INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency) VALUES
+			('%s', '%s', '%s', 'Cash28', 'cash', 'RUB');
+		INSERT INTO public.accounting_entries (id, family_id, account_id, category_id, category_source, amount_minor, currency, classification, entry_time, is_manual) VALUES
+			('%s', '%s', '%s', '%s', 'manual', -15000, 'RUB', 'expense', NOW(), TRUE);
+		INSERT INTO public.categorization_rules (id, family_id, created_by_user_id, category_id, priority, rule_type, match_value) VALUES
+			('%s', '%s', '%s', '%s', 100, 'merchant_name_contains', 'coffee');
+	`, famA, famB, usrA, usrB, usrA, usrB, famA, famB, famA, usrA, famB, usrB,
+		catA, famA, catChildA, famA, catA, accA, famA, usrA,
+		entA, famA, accA, catA, ruleA, famA, usrA, catA))
+	if err != nil {
+		t.Fatalf("seed v27 data failed: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(ctx, fmt.Sprintf("DELETE FROM public.families WHERE id IN ('%s', '%s'); DELETE FROM public.users WHERE id IN ('%s', '%s');", famA, famB, usrA, usrB))
+	}()
+
+	// 1. Upgrade 27 -> 28
+	if err := m.Migrate(28); err != nil {
+		t.Fatalf("upgrade 27->28 failed: %v", err)
+	}
+
+	// Verify startup security validators PASS on v28
+	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
+		t.Fatalf("ValidatePoolSecurity failed on v28: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed on v28: %v", err)
+	}
+
+	// Verify ownership, FORCE RLS, and PUBLIC/worker zero-privilege boundary
+	var owner string
+	var rls, forceRLS bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT pg_get_userbyid(c.relowner), c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'idempotency_keys'
+	`).Scan(&owner, &rls, &forceRLS); err != nil {
+		t.Fatalf("inspect idempotency_keys metadata failed: %v", err)
+	}
+	if owner != "family_admin" || !rls || !forceRLS {
+		t.Fatalf("unexpected idempotency_keys security metadata: owner=%q rls=%v forceRLS=%v", owner, rls, forceRLS)
+	}
+
+	// 2. Verify constraints on public.idempotency_keys
+	validHash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	validHash2 := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	famAUUID := uuid.MustParse(famA)
+	famBUUID := uuid.MustParse(famB)
+	usrAUUID := uuid.MustParse(usrA)
+	usrBUUID := uuid.MustParse(usrB)
+
+	// Valid insert as family_app under RLS
+	var insertedID uuid.UUID
+	err = WithFamilyUserTx(ctx, appPool, famAUUID, usrAUUID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at)
+			VALUES ($1, $2, 'POST /api/v1/transactions/manual', $3, $4, 201, '{"ok":true}'::jsonb, NOW() + INTERVAL '24 hours')
+			RETURNING id
+		`, famAUUID, usrAUUID, validHash, validHash2).Scan(&insertedID)
+	})
+	if err != nil {
+		t.Fatalf("valid idempotency_keys insert failed: %v", err)
+	}
+
+	// Duplicate scope must fail with 23505
+	err = WithFamilyUserTx(ctx, appPool, famAUUID, usrAUUID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at)
+			VALUES ($1, $2, 'POST /api/v1/transactions/manual', $3, $4, 201, '{"ok":true}'::jsonb, NOW() + INTERVAL '24 hours')
+		`, famAUUID, usrAUUID, validHash, validHash2)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("expected unique constraint violation on duplicate idempotency scope")
+	}
+
+	// Invalid hash / status / expiry / empty route must fail CHECK constraints
+	badInserts := []struct {
+		name string
+		sql  string
+	}{
+		{"bad_key_hash", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, $2, 'POST /a', 'not-hex', $4, 200, '{}'::jsonb, NOW() + INTERVAL '1 hour')`},
+		{"bad_req_hash", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, $2, 'POST /b', $3, 'UPPERCASE', 200, '{}'::jsonb, NOW() + INTERVAL '1 hour')`},
+		{"bad_status_500", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, $2, 'POST /c', $3, $4, 500, '{}'::jsonb, NOW() + INTERVAL '1 hour')`},
+		{"bad_expiry_past", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, $2, 'POST /d', $3, $4, 200, '{}'::jsonb, NOW() - INTERVAL '1 second')`},
+		{"empty_route", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, $2, '   ', $3, $4, 200, '{}'::jsonb, NOW() + INTERVAL '1 hour')`},
+		{"non_member_fk", `INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at) VALUES ($1, '28282828-2828-2828-2828-282828280004', 'POST /e', $3, $4, 200, '{}'::jsonb, NOW() + INTERVAL '1 hour')`},
+	}
+	for _, tc := range badInserts {
+		err = WithFamilyUserTx(ctx, appPool, famAUUID, usrAUUID, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, tc.sql, famAUUID, usrAUUID, validHash2, validHash2)
+			return err
+		})
+		if err == nil {
+			t.Fatalf("expected constraint failure for %s, got nil", tc.name)
+		}
+	}
+
+	// Cross-family RLS isolation: famB cannot see or delete famA's idempotency record, nor insert for famA
+	var famBSeen int
+	err = WithFamilyUserTx(ctx, appPool, famBUUID, usrBUUID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM public.idempotency_keys WHERE id = $1`, insertedID).Scan(&famBSeen)
+	})
+	if err != nil || famBSeen != 0 {
+		t.Fatalf("RLS isolation failed on idempotency_keys: famBSeen=%d err=%v", famBSeen, err)
+	}
+	err = WithFamilyUserTx(ctx, appPool, famBUUID, usrBUUID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, expires_at)
+			VALUES ($1, $2, 'POST /forged', $3, $4, 201, '{}'::jsonb, NOW() + INTERVAL '1 hour')
+		`, famAUUID, usrAUUID, validHash2, validHash2)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("expected RLS WITH CHECK violation on cross-family idempotency_keys insert")
+	}
+
+	// family_app must NOT have UPDATE privilege on idempotency_keys
+	err = WithFamilyUserTx(ctx, appPool, famAUUID, usrAUUID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.idempotency_keys SET response_status = 200 WHERE id = $1`, insertedID)
+		return err
+	})
+	if err == nil {
+		t.Fatalf("expected permission denied on family_app UPDATE to idempotency_keys")
+	}
+
+	// Tenant immutability trigger blocks family_id mutation even as superuser/admin
+	_, err = adminPool.Exec(ctx, `UPDATE public.idempotency_keys SET family_id = $1 WHERE id = $2`, famBUUID, insertedID)
+	if err == nil {
+		t.Fatalf("expected trg_immutability_idempotency_keys to block family_id UPDATE")
+	}
+
+	// family_worker must have zero access to idempotency_keys
+	err = WithFamilyTx(ctx, workerPool, famAUUID, func(tx pgx.Tx) error {
+		var c int
+		return tx.QueryRow(ctx, `SELECT count(*) FROM public.idempotency_keys`).Scan(&c)
+	})
+	if err == nil {
+		t.Fatalf("expected permission denied for family_worker SELECT on idempotency_keys")
+	}
+
+	// 3. Verify categories constraints (self-parent & archived consistency)
+	_, err = adminPool.Exec(ctx, `UPDATE public.categories SET parent_id = id WHERE id = $1`, catA)
+	if err == nil {
+		t.Fatalf("expected chk_categories_not_self_parent to reject self-parenting")
+	}
+	_, err = adminPool.Exec(ctx, `UPDATE public.categories SET is_archived = TRUE, archived_at = NULL WHERE id = $1`, catA)
+	if err == nil {
+		t.Fatalf("expected chk_categories_archived_consistency to reject is_archived=TRUE with NULL archived_at")
+	}
+	_, err = adminPool.Exec(ctx, `UPDATE public.categories SET is_archived = FALSE, archived_at = NOW() WHERE id = $1`, catA)
+	if err == nil {
+		t.Fatalf("expected chk_categories_archived_consistency to reject is_archived=FALSE with non-NULL archived_at")
+	}
+	// Valid soft-archive preserves children, rules, and accounting entries
+	if _, err := adminPool.Exec(ctx, `UPDATE public.categories SET is_archived = TRUE, archived_at = NOW() WHERE id = $1`, catA); err != nil {
+		t.Fatalf("valid soft-archive on categories failed: %v", err)
+	}
+
+	// 4. Startup validation failure probes (verify ValidatePoolSecurity & ValidateWorkerPoolSecurity catch tampering)
+	// Probe A: missing policy
+	if _, err := adminPool.Exec(ctx, `DROP POLICY rls_idempotency_keys_app ON public.idempotency_keys`); err != nil {
+		t.Fatalf("drop policy probe setup failed: %v", err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err == nil {
+		t.Fatalf("expected ValidatePoolSecurity to fail when rls_idempotency_keys_app is missing")
+	}
+	if _, err := adminPool.Exec(ctx, `CREATE POLICY rls_idempotency_keys_app ON public.idempotency_keys FOR ALL TO family_app USING (family_id = get_current_family_id()) WITH CHECK (family_id = get_current_family_id())`); err != nil {
+		t.Fatalf("restore policy failed: %v", err)
+	}
+
+	// Probe B: NO FORCE RLS
+	if _, err := adminPool.Exec(ctx, `ALTER TABLE public.idempotency_keys NO FORCE ROW LEVEL SECURITY`); err != nil {
+		t.Fatalf("no force rls probe setup failed: %v", err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err == nil {
+		t.Fatalf("expected ValidatePoolSecurity to fail when FORCE RLS is disabled on idempotency_keys")
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail when FORCE RLS is disabled on idempotency_keys")
+	}
+	if _, err := adminPool.Exec(ctx, `ALTER TABLE public.idempotency_keys FORCE ROW LEVEL SECURITY`); err != nil {
+		t.Fatalf("restore force rls failed: %v", err)
+	}
+
+	// Probe C: excessive UPDATE grant on family_app
+	if _, err := adminPool.Exec(ctx, `GRANT UPDATE ON public.idempotency_keys TO family_app`); err != nil {
+		t.Fatalf("grant update probe setup failed: %v", err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err == nil {
+		t.Fatalf("expected ValidatePoolSecurity to fail when family_app has UPDATE on idempotency_keys")
+	}
+	if _, err := adminPool.Exec(ctx, `REVOKE UPDATE ON public.idempotency_keys FROM family_app`); err != nil {
+		t.Fatalf("revoke update failed: %v", err)
+	}
+
+	// Probe D: excessive SELECT grant on family_worker
+	if _, err := adminPool.Exec(ctx, `GRANT SELECT ON public.idempotency_keys TO family_worker`); err != nil {
+		t.Fatalf("grant worker select probe setup failed: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail when family_worker has SELECT on idempotency_keys")
+	}
+	if _, err := adminPool.Exec(ctx, `REVOKE SELECT ON public.idempotency_keys FROM family_worker`); err != nil {
+		t.Fatalf("revoke worker select failed: %v", err)
+	}
+
+	// 5. Downgrade 28 -> 27 and verify existing user categories, children, rules, and entries survive untouched
+	if err := m.Migrate(27); err != nil {
+		t.Fatalf("downgrade 28->27 failed: %v", err)
+	}
+	var catCount, entCount, ruleCount, idempTblCount int
+	_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.categories WHERE id IN ($1, $2)`, catA, catChildA).Scan(&catCount)
+	_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE id = $1 AND category_id = $2`, entA, catA).Scan(&entCount)
+	_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.categorization_rules WHERE id = $1 AND category_id = $2`, ruleA, catA).Scan(&ruleCount)
+	_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'idempotency_keys'`).Scan(&idempTblCount)
+	if catCount != 2 || entCount != 1 || ruleCount != 1 || idempTblCount != 0 {
+		t.Fatalf("downgrade 28->27 integrity check failed: cats=%d ent=%d rule=%d idempTbl=%d", catCount, entCount, ruleCount, idempTblCount)
+	}
+
+	// 6. Re-upgrade 27 -> 28 and verify clean final state + validators
+	if err := m.Migrate(28); err != nil {
+		t.Fatalf("re-upgrade 27->28 failed: %v", err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 28 || dirty {
+		t.Fatalf("expected clean version 28 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
+		t.Fatalf("ValidatePoolSecurity failed after 27->28 re-upgrade: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 27->28 re-upgrade: %v", err)
 	}
 }

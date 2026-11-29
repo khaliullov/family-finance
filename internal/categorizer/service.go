@@ -27,18 +27,7 @@ func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
 }
 
-// CreateRule persists a validated categorization rule and records an append-only audit log.
-// When req.ApplyRetroactively is true, eligible non-manual accounting entries are categorized
-// atomically in the same tenant transaction.
-func (s *Service) CreateRule(
-	ctx context.Context,
-	familyID, userID uuid.UUID,
-	req CreateRuleRequest,
-) (*Rule, *CategorizeStats, error) {
-	if s.pool == nil {
-		return nil, nil, errors.New("categorizer service pool is nil")
-	}
-
+func buildNewRule(familyID, userID uuid.UUID, req CreateRuleRequest) (Rule, error) {
 	priority := req.Priority
 	if priority == 0 {
 		priority = 100
@@ -80,90 +69,33 @@ func (s *Service) CreateRule(
 	}
 
 	if err := ValidateRule(rule); err != nil {
+		return Rule{}, err
+	}
+	return rule, nil
+}
+
+// CreateRule persists a validated categorization rule and records an append-only audit log.
+// When req.ApplyRetroactively is true, eligible non-manual accounting entries are categorized
+// atomically in the same tenant transaction.
+func (s *Service) CreateRule(
+	ctx context.Context,
+	familyID, userID uuid.UUID,
+	req CreateRuleRequest,
+) (*Rule, *CategorizeStats, error) {
+	if s.pool == nil {
+		return nil, nil, errors.New("categorizer service pool is nil")
+	}
+
+	rule, err := buildNewRule(familyID, userID, req)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	var stats *CategorizeStats
-	err := database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
-		// Verify target category belongs to this family
-		var catExists bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
-		`, familyID, rule.CategoryID).Scan(&catExists); err != nil {
-			return fmt.Errorf("verify category: %w", err)
-		}
-		if !catExists {
-			return ErrCategoryNotFound
-		}
-
-		// Verify optional account_id belongs to this family
-		if rule.AccountID != nil {
-			var accExists bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
-			`, familyID, *rule.AccountID).Scan(&accExists); err != nil {
-				return fmt.Errorf("verify account: %w", err)
-			}
-			if !accExists {
-				return ErrAccountNotFound
-			}
-		}
-
-		// Canonical account-first lock ordering (FINDING-3.3-002):
-		// Always lock family accounts BEFORE mutating categorization_rules so
-		// FK FOR KEY SHARE checks on accounts can never invert with DeleteRule/CategorizeFamilyEntries.
-		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
-			return err
-		}
-
-		err := tx.QueryRow(ctx, `
-			INSERT INTO public.categorization_rules (
-				id, family_id, created_by_user_id, category_id,
-				priority, scope, account_id, direction,
-				rule_type, match_value, min_amount_minor, max_amount_minor, currency, is_active
-			) VALUES (
-				$1, $2, $3, $4,
-				$5, $6, $7, $8,
-				$9, $10, $11, $12, $13, $14
-			)
-			RETURNING created_at, updated_at
-		`,
-			rule.ID, rule.FamilyID, rule.CreatedByUserID, rule.CategoryID,
-			rule.Priority, string(rule.Scope), rule.AccountID, string(rule.Direction),
-			string(rule.RuleType), rule.MatchValue, rule.MinAmountMinor, rule.MaxAmountMinor, rule.Currency, rule.IsActive,
-		).Scan(&rule.CreatedAt, &rule.UpdatedAt)
-		if err != nil {
-			return fmt.Errorf("insert categorization rule: %w", err)
-		}
-
-		auditPayload, _ := json.Marshal(map[string]any{
-			"category_id":         rule.CategoryID.String(),
-			"priority":            rule.Priority,
-			"scope":               string(rule.Scope),
-			"direction":           string(rule.Direction),
-			"rule_type":           string(rule.RuleType),
-			"match_value":         rule.MatchValue,
-			"is_active":           rule.IsActive,
-			"apply_retroactively": req.ApplyRetroactively,
-		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, new_values)
-			VALUES ($1, $2, 'categorization_rules', $3, 'create_rule', $4)
-		`, familyID, userID, rule.ID, auditPayload); err != nil {
-			return fmt.Errorf("insert rule audit log: %w", err)
-		}
-
-		if req.ApplyRetroactively {
-			st, err := s.categorizeTx(ctx, tx, familyID, CategorizeOptions{
-				ReprocessAuto: true,
-				SkipCancelled: true,
-			})
-			if err != nil {
-				return err
-			}
-			stats = st
-		}
-		return nil
+	err = database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		var err error
+		stats, err = s.createRuleWithPreparedTx(ctx, tx, familyID, userID, &rule, req.ApplyRetroactively)
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
@@ -171,16 +103,118 @@ func (s *Service) CreateRule(
 	return &rule, stats, nil
 }
 
-// UpdateRule modifies an existing categorization rule and optionally reprocesses non-manual entries.
-func (s *Service) UpdateRule(
+// CreateRuleTx persists a validated categorization rule inside a caller-owned tenant transaction.
+// It never begins, commits, or rolls back tx, preserving canonical account-first lock ordering.
+func (s *Service) CreateRuleTx(
 	ctx context.Context,
-	familyID, userID, ruleID uuid.UUID,
-	req UpdateRuleRequest,
+	tx pgx.Tx,
+	familyID, userID uuid.UUID,
+	req CreateRuleRequest,
 ) (*Rule, *CategorizeStats, error) {
-	if s.pool == nil {
-		return nil, nil, errors.New("categorizer service pool is nil")
+	if tx == nil {
+		return nil, nil, errors.New("categorizer transaction is nil")
+	}
+	rule, err := buildNewRule(familyID, userID, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	stats, err := s.createRuleWithPreparedTx(ctx, tx, familyID, userID, &rule, req.ApplyRetroactively)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &rule, stats, nil
+}
+
+func (s *Service) createRuleWithPreparedTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, userID uuid.UUID,
+	rule *Rule,
+	applyRetroactively bool,
+) (*CategorizeStats, error) {
+	// Verify target category belongs to this family
+	var catExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
+	`, familyID, rule.CategoryID).Scan(&catExists); err != nil {
+		return nil, fmt.Errorf("verify category: %w", err)
+	}
+	if !catExists {
+		return nil, ErrCategoryNotFound
 	}
 
+	// Verify optional account_id belongs to this family
+	if rule.AccountID != nil {
+		var accExists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
+		`, familyID, *rule.AccountID).Scan(&accExists); err != nil {
+			return nil, fmt.Errorf("verify account: %w", err)
+		}
+		if !accExists {
+			return nil, ErrAccountNotFound
+		}
+	}
+
+	// Canonical account-first lock ordering (FINDING-3.3-002):
+	// Always lock family accounts BEFORE mutating categorization_rules so
+	// FK FOR KEY SHARE checks on accounts can never invert with DeleteRule/CategorizeFamilyEntries.
+	if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+		return nil, err
+	}
+
+	err := tx.QueryRow(ctx, `
+		INSERT INTO public.categorization_rules (
+			id, family_id, created_by_user_id, category_id,
+			priority, scope, account_id, direction,
+			rule_type, match_value, min_amount_minor, max_amount_minor, currency, is_active
+		) VALUES (
+			$1, $2, $3, $4,
+			$5, $6, $7, $8,
+			$9, $10, $11, $12, $13, $14
+		)
+		RETURNING created_at, updated_at
+	`,
+		rule.ID, rule.FamilyID, rule.CreatedByUserID, rule.CategoryID,
+		rule.Priority, string(rule.Scope), rule.AccountID, string(rule.Direction),
+		string(rule.RuleType), rule.MatchValue, rule.MinAmountMinor, rule.MaxAmountMinor, rule.Currency, rule.IsActive,
+	).Scan(&rule.CreatedAt, &rule.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("insert categorization rule: %w", err)
+	}
+
+	auditPayload, _ := json.Marshal(map[string]any{
+		"category_id":         rule.CategoryID.String(),
+		"priority":            rule.Priority,
+		"scope":               string(rule.Scope),
+		"direction":           string(rule.Direction),
+		"rule_type":           string(rule.RuleType),
+		"match_value":         rule.MatchValue,
+		"is_active":           rule.IsActive,
+		"apply_retroactively": applyRetroactively,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, new_values)
+		VALUES ($1, $2, 'categorization_rules', $3, 'create_rule', $4)
+	`, familyID, userID, rule.ID, auditPayload); err != nil {
+		return nil, fmt.Errorf("insert rule audit log: %w", err)
+	}
+
+	var stats *CategorizeStats
+	if applyRetroactively {
+		st, err := s.categorizeTx(ctx, tx, familyID, CategorizeOptions{
+			ReprocessAuto: true,
+			SkipCancelled: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		stats = st
+	}
+	return stats, nil
+}
+
+func buildUpdatedRule(familyID, userID, ruleID uuid.UUID, req UpdateRuleRequest) (Rule, error) {
 	priority := req.Priority
 	if priority == 0 {
 		priority = 100
@@ -216,131 +250,178 @@ func (s *Service) UpdateRule(
 		IsActive:        req.IsActive,
 	}
 	if err := ValidateRule(candidate); err != nil {
+		return Rule{}, err
+	}
+	return candidate, nil
+}
+
+// UpdateRule modifies an existing categorization rule and optionally reprocesses non-manual entries.
+func (s *Service) UpdateRule(
+	ctx context.Context,
+	familyID, userID, ruleID uuid.UUID,
+	req UpdateRuleRequest,
+) (*Rule, *CategorizeStats, error) {
+	if s.pool == nil {
+		return nil, nil, errors.New("categorizer service pool is nil")
+	}
+
+	candidate, err := buildUpdatedRule(familyID, userID, ruleID, req)
+	if err != nil {
 		return nil, nil, err
 	}
 
-	var updated Rule
+	var updated *Rule
 	var stats *CategorizeStats
-	err := database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
-		var catExists bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
-		`, familyID, candidate.CategoryID).Scan(&catExists); err != nil {
-			return fmt.Errorf("verify category: %w", err)
-		}
-		if !catExists {
-			return ErrCategoryNotFound
-		}
-
-		// Verify optional account_id belongs to this family
-		if candidate.AccountID != nil {
-			var accExists bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
-			`, familyID, *candidate.AccountID).Scan(&accExists); err != nil {
-				return fmt.Errorf("verify account: %w", err)
-			}
-			if !accExists {
-				return ErrAccountNotFound
-			}
-		}
-
-		// Canonical account-first lock ordering (FINDING-3.3-002):
-		// Always acquire account locks BEFORE locking categorization_rules FOR UPDATE so
-		// UpdateRule (even when ApplyRetroactively=false with account_id FK check) can never
-		// form an AB-BA deadlock (SQLSTATE 40P01) with DeleteRule or CategorizeFamilyEntries.
-		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
-			return err
-		}
-
-		var oldCategoryID uuid.UUID
-		var oldPriority int
-		var oldMatchValue string
-		var oldScope string
-		var oldActive bool
-		err := tx.QueryRow(ctx, `
-			SELECT created_by_user_id, category_id, priority, scope, match_value, is_active, created_at
-			FROM public.categorization_rules
-			WHERE family_id = $1 AND id = $2
-			FOR UPDATE
-		`, familyID, ruleID).Scan(
-			&candidate.CreatedByUserID, &oldCategoryID, &oldPriority, &oldScope, &oldMatchValue, &oldActive, &candidate.CreatedAt,
-		)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrRuleNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock categorization rule: %w", err)
-		}
-		// Enforce personal user-scoped rule ownership: another family member cannot hijack or alter it.
-		if oldScope == string(RuleScopeUser) && candidate.CreatedByUserID != userID {
-			return ErrRuleForbidden
-		}
-
-		err = tx.QueryRow(ctx, `
-			UPDATE public.categorization_rules
-			SET category_id = $3,
-			    priority = $4,
-			    scope = $5,
-			    account_id = $6,
-			    direction = $7,
-			    rule_type = $8,
-			    match_value = $9,
-			    min_amount_minor = $10,
-			    max_amount_minor = $11,
-			    currency = $12,
-			    is_active = $13,
-			    updated_at = NOW()
-			WHERE family_id = $1 AND id = $2
-			RETURNING updated_at
-		`,
-			familyID, ruleID, candidate.CategoryID,
-			candidate.Priority, string(candidate.Scope), candidate.AccountID, string(candidate.Direction),
-			string(candidate.RuleType), candidate.MatchValue, candidate.MinAmountMinor, candidate.MaxAmountMinor,
-			candidate.Currency, candidate.IsActive,
-		).Scan(&candidate.UpdatedAt)
-		if err != nil {
-			return fmt.Errorf("update categorization rule: %w", err)
-		}
-		updated = candidate
-
-		oldAudit, _ := json.Marshal(map[string]any{
-			"category_id": oldCategoryID.String(),
-			"priority":    oldPriority,
-			"match_value": oldMatchValue,
-			"is_active":   oldActive,
-		})
-		newAudit, _ := json.Marshal(map[string]any{
-			"category_id":         updated.CategoryID.String(),
-			"priority":            updated.Priority,
-			"scope":               string(updated.Scope),
-			"direction":           string(updated.Direction),
-			"rule_type":           string(updated.RuleType),
-			"match_value":         updated.MatchValue,
-			"is_active":           updated.IsActive,
-			"apply_retroactively": req.ApplyRetroactively,
-		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)
-			VALUES ($1, $2, 'categorization_rules', $3, 'update_rule', $4, $5)
-		`, familyID, userID, ruleID, oldAudit, newAudit); err != nil {
-			return fmt.Errorf("insert update rule audit log: %w", err)
-		}
-
-		if req.ApplyRetroactively {
-			st, err := s.categorizeTx(ctx, tx, familyID, CategorizeOptions{
-				ReprocessAuto: true,
-				SkipCancelled: true,
-			})
-			if err != nil {
-				return err
-			}
-			stats = st
-		}
-		return nil
+	err = database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		var err error
+		updated, stats, err = s.updateRuleWithPreparedTx(ctx, tx, familyID, userID, ruleID, candidate, req.ApplyRetroactively)
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	return updated, stats, nil
+}
+
+// UpdateRuleTx modifies an existing categorization rule inside a caller-owned tenant transaction.
+func (s *Service) UpdateRuleTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, userID, ruleID uuid.UUID,
+	req UpdateRuleRequest,
+) (*Rule, *CategorizeStats, error) {
+	if tx == nil {
+		return nil, nil, errors.New("categorizer transaction is nil")
+	}
+	candidate, err := buildUpdatedRule(familyID, userID, ruleID, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.updateRuleWithPreparedTx(ctx, tx, familyID, userID, ruleID, candidate, req.ApplyRetroactively)
+}
+
+func (s *Service) updateRuleWithPreparedTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, userID, ruleID uuid.UUID,
+	candidate Rule,
+	applyRetroactively bool,
+) (*Rule, *CategorizeStats, error) {
+	var catExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
+	`, familyID, candidate.CategoryID).Scan(&catExists); err != nil {
+		return nil, nil, fmt.Errorf("verify category: %w", err)
+	}
+	if !catExists {
+		return nil, nil, ErrCategoryNotFound
+	}
+
+	// Verify optional account_id belongs to this family
+	if candidate.AccountID != nil {
+		var accExists bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM public.accounts WHERE family_id = $1 AND id = $2)
+		`, familyID, *candidate.AccountID).Scan(&accExists); err != nil {
+			return nil, nil, fmt.Errorf("verify account: %w", err)
+		}
+		if !accExists {
+			return nil, nil, ErrAccountNotFound
+		}
+	}
+
+	// Canonical account-first lock ordering (FINDING-3.3-002):
+	// Always acquire account locks BEFORE locking categorization_rules FOR UPDATE so
+	// UpdateRule (even when ApplyRetroactively=false with account_id FK check) can never
+	// form an AB-BA deadlock (SQLSTATE 40P01) with DeleteRule or CategorizeFamilyEntries.
+	if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+		return nil, nil, err
+	}
+
+	var oldCategoryID uuid.UUID
+	var oldPriority int
+	var oldMatchValue string
+	var oldScope string
+	var oldActive bool
+	err := tx.QueryRow(ctx, `
+		SELECT created_by_user_id, category_id, priority, scope, match_value, is_active, created_at
+		FROM public.categorization_rules
+		WHERE family_id = $1 AND id = $2
+		FOR UPDATE
+	`, familyID, ruleID).Scan(
+		&candidate.CreatedByUserID, &oldCategoryID, &oldPriority, &oldScope, &oldMatchValue, &oldActive, &candidate.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, ErrRuleNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock categorization rule: %w", err)
+	}
+	// Enforce personal user-scoped rule ownership: another family member cannot hijack or alter it.
+	if oldScope == string(RuleScopeUser) && candidate.CreatedByUserID != userID {
+		return nil, nil, ErrRuleForbidden
+	}
+
+	err = tx.QueryRow(ctx, `
+		UPDATE public.categorization_rules
+		SET category_id = $3,
+		    priority = $4,
+		    scope = $5,
+		    account_id = $6,
+		    direction = $7,
+		    rule_type = $8,
+		    match_value = $9,
+		    min_amount_minor = $10,
+		    max_amount_minor = $11,
+		    currency = $12,
+		    is_active = $13,
+		    updated_at = NOW()
+		WHERE family_id = $1 AND id = $2
+		RETURNING updated_at
+	`,
+		familyID, ruleID, candidate.CategoryID,
+		candidate.Priority, string(candidate.Scope), candidate.AccountID, string(candidate.Direction),
+		string(candidate.RuleType), candidate.MatchValue, candidate.MinAmountMinor, candidate.MaxAmountMinor,
+		candidate.Currency, candidate.IsActive,
+	).Scan(&candidate.UpdatedAt)
+	if err != nil {
+		return nil, nil, fmt.Errorf("update categorization rule: %w", err)
+	}
+	updated := candidate
+
+	oldAudit, _ := json.Marshal(map[string]any{
+		"category_id": oldCategoryID.String(),
+		"priority":    oldPriority,
+		"match_value": oldMatchValue,
+		"is_active":   oldActive,
+	})
+	newAudit, _ := json.Marshal(map[string]any{
+		"category_id":         updated.CategoryID.String(),
+		"priority":            updated.Priority,
+		"scope":               string(updated.Scope),
+		"direction":           string(updated.Direction),
+		"rule_type":           string(updated.RuleType),
+		"match_value":         updated.MatchValue,
+		"is_active":           updated.IsActive,
+		"apply_retroactively": applyRetroactively,
+	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)
+		VALUES ($1, $2, 'categorization_rules', $3, 'update_rule', $4, $5)
+	`, familyID, userID, ruleID, oldAudit, newAudit); err != nil {
+		return nil, nil, fmt.Errorf("insert update rule audit log: %w", err)
+	}
+
+	var stats *CategorizeStats
+	if applyRetroactively {
+		st, err := s.categorizeTx(ctx, tx, familyID, CategorizeOptions{
+			ReprocessAuto: true,
+			SkipCancelled: true,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		stats = st
 	}
 	return &updated, stats, nil
 }
@@ -352,49 +433,57 @@ func (s *Service) DeleteRule(ctx context.Context, familyID, userID, ruleID uuid.
 	}
 
 	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
-		// Canonical account-first lock ordering (FINDING-3.2-003):
-		// Prevents SQLSTATE 23503 FK race if CategorizeFamilyEntries is concurrently
-		// categorizing entries with this rule ID in the same family.
-		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
-			return err
-		}
-
-		var creatorID uuid.UUID
-		var ruleScope string
-		err := tx.QueryRow(ctx, `
-			SELECT created_by_user_id, scope
-			FROM public.categorization_rules
-			WHERE family_id = $1 AND id = $2
-			FOR UPDATE
-		`, familyID, ruleID).Scan(&creatorID, &ruleScope)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrRuleNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock categorization rule for delete: %w", err)
-		}
-		if ruleScope == string(RuleScopeUser) && creatorID != userID {
-			return ErrRuleForbidden
-		}
-
-		cmdTag, err := tx.Exec(ctx, `
-			DELETE FROM public.categorization_rules
-			WHERE family_id = $1 AND id = $2
-		`, familyID, ruleID)
-		if err != nil {
-			return fmt.Errorf("delete categorization rule: %w", err)
-		}
-		if cmdTag.RowsAffected() == 0 {
-			return ErrRuleNotFound
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action)
-			VALUES ($1, $2, 'categorization_rules', $3, 'delete_rule')
-		`, familyID, userID, ruleID); err != nil {
-			return fmt.Errorf("insert delete rule audit log: %w", err)
-		}
-		return nil
+		return s.DeleteRuleTx(ctx, tx, familyID, userID, ruleID)
 	})
+}
+
+// DeleteRuleTx deletes a categorization rule inside a caller-owned tenant transaction.
+func (s *Service) DeleteRuleTx(ctx context.Context, tx pgx.Tx, familyID, userID, ruleID uuid.UUID) error {
+	if tx == nil {
+		return errors.New("categorizer transaction is nil")
+	}
+	// Canonical account-first lock ordering (FINDING-3.2-003):
+	// Prevents SQLSTATE 23503 FK race if CategorizeFamilyEntries is concurrently
+	// categorizing entries with this rule ID in the same family.
+	if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+		return err
+	}
+
+	var creatorID uuid.UUID
+	var ruleScope string
+	err := tx.QueryRow(ctx, `
+		SELECT created_by_user_id, scope
+		FROM public.categorization_rules
+		WHERE family_id = $1 AND id = $2
+		FOR UPDATE
+	`, familyID, ruleID).Scan(&creatorID, &ruleScope)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrRuleNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock categorization rule for delete: %w", err)
+	}
+	if ruleScope == string(RuleScopeUser) && creatorID != userID {
+		return ErrRuleForbidden
+	}
+
+	cmdTag, err := tx.Exec(ctx, `
+		DELETE FROM public.categorization_rules
+		WHERE family_id = $1 AND id = $2
+	`, familyID, ruleID)
+	if err != nil {
+		return fmt.Errorf("delete categorization rule: %w", err)
+	}
+	if cmdTag.RowsAffected() == 0 {
+		return ErrRuleNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action)
+		VALUES ($1, $2, 'categorization_rules', $3, 'delete_rule')
+	`, familyID, userID, ruleID); err != nil {
+		return fmt.Errorf("insert delete rule audit log: %w", err)
+	}
+	return nil
 }
 
 // ListRules returns all categorization rules for the family ordered deterministically.
@@ -426,86 +515,100 @@ func (s *Service) SetManualCategory(
 		return errors.New("categorizer service pool is nil")
 	}
 
+	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		return s.SetManualCategoryTx(ctx, tx, familyID, userID, entryID, categoryID, reason)
+	})
+}
+
+// SetManualCategoryTx explicitly sets an accounting entry's manual category inside a caller-owned transaction.
+func (s *Service) SetManualCategoryTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, userID, entryID, categoryID uuid.UUID,
+	reason string,
+) error {
+	if tx == nil {
+		return errors.New("categorizer transaction is nil")
+	}
+
 	trimmedReason := strings.TrimSpace(reason)
 	if trimmedReason == "" {
 		trimmedReason = "manual user category assignment"
 	}
 
-	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
-		var catExists bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
-		`, familyID, categoryID).Scan(&catExists); err != nil {
-			return fmt.Errorf("verify category: %w", err)
-		}
-		if !catExists {
-			return ErrCategoryNotFound
-		}
+	var catExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM public.categories WHERE family_id = $1 AND id = $2)
+	`, familyID, categoryID).Scan(&catExists); err != nil {
+		return fmt.Errorf("verify category: %w", err)
+	}
+	if !catExists {
+		return ErrCategoryNotFound
+	}
 
-		// Canonical account-first lock ordering
-		var accountID uuid.UUID
-		err := tx.QueryRow(ctx, `
-			SELECT account_id FROM public.accounting_entries WHERE family_id = $1 AND id = $2
-		`, familyID, entryID).Scan(&accountID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEntryNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lookup entry account: %w", err)
-		}
+	// Canonical account-first lock ordering
+	var accountID uuid.UUID
+	err := tx.QueryRow(ctx, `
+		SELECT account_id FROM public.accounting_entries WHERE family_id = $1 AND id = $2
+	`, familyID, entryID).Scan(&accountID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrEntryNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lookup entry account: %w", err)
+	}
 
-		if _, err := tx.Exec(ctx, `
-			SELECT id FROM public.accounts WHERE family_id = $1 AND id = $2 FOR UPDATE
-		`, familyID, accountID); err != nil {
-			return fmt.Errorf("lock account: %w", err)
-		}
+	if _, err := tx.Exec(ctx, `
+		SELECT id FROM public.accounts WHERE family_id = $1 AND id = $2 FOR UPDATE
+	`, familyID, accountID); err != nil {
+		return fmt.Errorf("lock account: %w", err)
+	}
 
-		var oldCategoryID *uuid.UUID
-		var oldSource string
-		err = tx.QueryRow(ctx, `
-			SELECT category_id, category_source
-			FROM public.accounting_entries
-			WHERE family_id = $1 AND id = $2
-			FOR UPDATE
-		`, familyID, entryID).Scan(&oldCategoryID, &oldSource)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrEntryNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock accounting entry: %w", err)
-		}
+	var oldCategoryID *uuid.UUID
+	var oldSource string
+	err = tx.QueryRow(ctx, `
+		SELECT category_id, category_source
+		FROM public.accounting_entries
+		WHERE family_id = $1 AND id = $2
+		FOR UPDATE
+	`, familyID, entryID).Scan(&oldCategoryID, &oldSource)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrEntryNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock accounting entry: %w", err)
+	}
 
-		if _, err := tx.Exec(ctx, `
-			UPDATE public.accounting_entries
-			SET category_id = $3,
-			    category_source = 'manual',
-			    categorized_by_rule_id = NULL,
-			    categorization_reason = $4,
-			    categorized_at = NOW(),
-			    updated_at = NOW()
-			WHERE family_id = $1 AND id = $2
-		`, familyID, entryID, categoryID, trimmedReason); err != nil {
-			return fmt.Errorf("update manual category: %w", err)
-		}
+	if _, err := tx.Exec(ctx, `
+		UPDATE public.accounting_entries
+		SET category_id = $3,
+		    category_source = 'manual',
+		    categorized_by_rule_id = NULL,
+		    categorization_reason = $4,
+		    categorized_at = NOW(),
+		    updated_at = NOW()
+		WHERE family_id = $1 AND id = $2
+	`, familyID, entryID, categoryID, trimmedReason); err != nil {
+		return fmt.Errorf("update manual category: %w", err)
+	}
 
-		oldValMap := map[string]any{"category_source": oldSource}
-		if oldCategoryID != nil {
-			oldValMap["category_id"] = oldCategoryID.String()
-		}
-		oldJSON, _ := json.Marshal(oldValMap)
-		newJSON, _ := json.Marshal(map[string]any{
-			"category_id":     categoryID.String(),
-			"category_source": string(CategorySourceManual),
-			"reason":          trimmedReason,
-		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)
-			VALUES ($1, $2, 'accounting_entries', $3, 'set_manual_category', $4, $5)
-		`, familyID, userID, entryID, oldJSON, newJSON); err != nil {
-			return fmt.Errorf("insert manual category audit log: %w", err)
-		}
-		return nil
+	oldValMap := map[string]any{"category_source": oldSource}
+	if oldCategoryID != nil {
+		oldValMap["category_id"] = oldCategoryID.String()
+	}
+	oldJSON, _ := json.Marshal(oldValMap)
+	newJSON, _ := json.Marshal(map[string]any{
+		"category_id":     categoryID.String(),
+		"category_source": string(CategorySourceManual),
+		"reason":          trimmedReason,
 	})
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)
+		VALUES ($1, $2, 'accounting_entries', $3, 'set_manual_category', $4, $5)
+	`, familyID, userID, entryID, oldJSON, newJSON); err != nil {
+		return fmt.Errorf("insert manual category audit log: %w", err)
+	}
+	return nil
 }
 
 // CategorizeFamilyEntries runs deterministic automated categorization for eligible accounting entries

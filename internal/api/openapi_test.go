@@ -29,6 +29,8 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 		"invalid_params:",
 		"MoneyDTO:",
 		"XFamilyID:",
+		"IdempotencyKey:",
+		"IdempotencyReplayed:",
 		"PageLimit:",
 		"PageCursor:",
 	}
@@ -38,7 +40,7 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 		}
 	}
 
-	// 2. Every Stage 4.0 and core implemented /api/v1 path must be documented
+	// 2. Every Stage 4.0-4.3 implemented /api/v1 path must be documented
 	implementedPaths := []string{
 		"  /health:",
 		"  /ready:",
@@ -57,10 +59,20 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 		"  /cards/{id}:",
 		"  /cards/{id}/close:",
 		"  /categories:",
+		"  /categories/{id}:",
+		"  /categories/{id}/archive:",
 		"  /rules:",
+		"  /rules/{id}:",
 		"  /transfers/suggested:",
+		"  /transfers/{id}/confirm:",
+		"  /transfers/{id}/reject:",
+		"  /transfers/manual-link:",
 		"  /transactions:",
 		"  /transactions/{id}:",
+		"  /transactions/{id}/splits:",
+		"  /transactions/entries/{id}/category:",
+		"  /manual-transactions:",
+		"  /manual-transactions/{id}:",
 		"  /transfers:",
 		"  /analytics/summary:",
 		"  /analytics/cashflow:",
@@ -78,9 +90,7 @@ func TestOpenAPIV1ContractValidation(t *testing.T) {
 	// 3. Deferred / unimplemented endpoints must NOT be speculatively listed in v1.yaml
 	deferredPaths := []string{
 		"  /families/members:",
-		"  /transfers/manual-link:",
-		"  /transfers/{match_id}/confirm:",
-		"  /transfers/{match_id}/reject:",
+		"  /jobs/{id}:",
 	}
 	for _, p := range deferredPaths {
 		if strings.Contains(spec, p) {

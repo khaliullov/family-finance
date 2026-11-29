@@ -398,11 +398,17 @@ func setupRouter(pool *pgxpool.Pool, authCfg *auth.Config, opts ...RouterOptions
 	cursorCodec := api.NewSignedCursorCodec(authCfg.JWTSecret)
 	readHandler := api.NewReadHandler(analyticsSvc, cursorCodec)
 
+	// Stage 4.3 Financial Mutation & Persistent Idempotency Routes
+	idempStore := api.NewIdempotencyStore(pool, api.DefaultIdempotencyTTL)
+	mutationSvc := api.NewMutationService(pool, categorizerSvc, transferMatchSvc)
+	mutationHandler := api.NewMutationHandler(mutationSvc, idempStore)
+
 	// 6. Register Domain Routes Protected by AuthMiddleware
 	authMw := auth.AuthMiddleware(jwtMgr, authRepo)
 
 	v1Handler.RegisterRoutes(mux, authMw)
 	readHandler.RegisterRoutes(mux, authMw)
+	mutationHandler.RegisterRoutes(mux, authMw)
 	authHandler.RegisterRoutes(mux, authMw)
 	accountHandler.RegisterRoutes(mux, authMw)
 	transactionHandler.RegisterRoutes(mux, authMw)

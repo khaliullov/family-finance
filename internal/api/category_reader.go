@@ -13,23 +13,26 @@ import (
 
 // CategoryRecord is the read-only persistence projection for public.categories.
 type CategoryRecord struct {
-	ID        uuid.UUID
-	FamilyID  uuid.UUID
-	ParentID  *uuid.UUID
-	Name      string
-	Type      string
-	Icon      *string
-	Color     *string
-	IsSystem  bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID         uuid.UUID
+	FamilyID   uuid.UUID
+	ParentID   *uuid.UUID
+	Name       string
+	Type       string
+	Icon       *string
+	Color      *string
+	IsSystem   bool
+	IsArchived bool
+	ArchivedAt *time.Time
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 // CategoryListFilter constrains category queries with strictly allowlisted filters and keyset pagination.
 type CategoryListFilter struct {
-	Type   string // "", "expense", "income", "transfer"
-	Limit  int
-	Cursor *KeysetCursor
+	Type            string // "", "expense", "income", "transfer"
+	IncludeArchived bool
+	Limit           int
+	Cursor          *KeysetCursor
 }
 
 // CategoryReader abstracts tenant-scoped category queries so HTTP handlers remain SQL-free.
@@ -73,29 +76,31 @@ func (r *PostgresCategoryReader) ListCategories(ctx context.Context, familyID uu
 
 		if filter.Cursor == nil {
 			rows, err = tx.Query(ctx, `
-				SELECT id, family_id, parent_id, name, type, icon, color, is_system, created_at, updated_at
+				SELECT id, family_id, parent_id, name, type, icon, color, is_system, is_archived, archived_at, created_at, updated_at
 				FROM public.categories
 				WHERE family_id = $1
 				  AND ($2 = '' OR type = $2)
+				  AND ($3::boolean OR is_archived = FALSE)
 				ORDER BY is_system DESC, name ASC, id ASC
-				LIMIT $3
-			`, familyID, filter.Type, fetchLimit)
+				LIMIT $4
+			`, familyID, filter.Type, filter.IncludeArchived, fetchLimit)
 		} else {
 			if filter.Cursor.Flag == nil || filter.Cursor.Label == nil {
 				return BadRequest(CodeInvalidCursor, "categories pagination cursor is missing sort key fields")
 			}
 			rows, err = tx.Query(ctx, `
-				SELECT id, family_id, parent_id, name, type, icon, color, is_system, created_at, updated_at
+				SELECT id, family_id, parent_id, name, type, icon, color, is_system, is_archived, archived_at, created_at, updated_at
 				FROM public.categories
 				WHERE family_id = $1
 				  AND ($2 = '' OR type = $2)
+				  AND ($3::boolean OR is_archived = FALSE)
 				  AND (
-				      (is_system = $3 AND (name > $4 OR (name = $4 AND id > $5)))
-				      OR ($3 = TRUE AND is_system = FALSE)
+				      (is_system = $4 AND (name > $5 OR (name = $5 AND id > $6)))
+				      OR ($4 = TRUE AND is_system = FALSE)
 				  )
 				ORDER BY is_system DESC, name ASC, id ASC
-				LIMIT $6
-			`, familyID, filter.Type, *filter.Cursor.Flag, *filter.Cursor.Label, filter.Cursor.ID, fetchLimit)
+				LIMIT $7
+			`, familyID, filter.Type, filter.IncludeArchived, *filter.Cursor.Flag, *filter.Cursor.Label, filter.Cursor.ID, fetchLimit)
 		}
 		if err != nil {
 			return fmt.Errorf("query categories: %w", err)
@@ -106,7 +111,8 @@ func (r *PostgresCategoryReader) ListCategories(ctx context.Context, familyID uu
 			var rec CategoryRecord
 			if err := rows.Scan(
 				&rec.ID, &rec.FamilyID, &rec.ParentID, &rec.Name, &rec.Type,
-				&rec.Icon, &rec.Color, &rec.IsSystem, &rec.CreatedAt, &rec.UpdatedAt,
+				&rec.Icon, &rec.Color, &rec.IsSystem, &rec.IsArchived, &rec.ArchivedAt,
+				&rec.CreatedAt, &rec.UpdatedAt,
 			); err != nil {
 				return fmt.Errorf("scan category: %w", err)
 			}

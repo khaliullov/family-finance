@@ -92,17 +92,19 @@ type ReadyResponse struct {
 	APIVersion string `json:"api_version"`
 }
 
-// CategoryDTO is the explicit wire representation for GET /api/v1/categories.
+// CategoryDTO is the explicit wire representation for category endpoints.
 type CategoryDTO struct {
-	ID        uuid.UUID  `json:"id"`
-	ParentID  *uuid.UUID `json:"parent_id,omitempty"`
-	Name      string     `json:"name"`
-	Type      string     `json:"type"`
-	Icon      *string    `json:"icon,omitempty"`
-	Color     *string    `json:"color,omitempty"`
-	IsSystem  bool       `json:"is_system"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	ID         uuid.UUID  `json:"id"`
+	ParentID   *uuid.UUID `json:"parent_id,omitempty"`
+	Name       string     `json:"name"`
+	Type       string     `json:"type"`
+	Icon       *string    `json:"icon,omitempty"`
+	Color      *string    `json:"color,omitempty"`
+	IsSystem   bool       `json:"is_system"`
+	IsArchived bool       `json:"is_archived"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
 // CategorizationRuleDTO is the explicit wire representation for GET /api/v1/rules.
@@ -226,15 +228,29 @@ func (h *Handler) HandleListCategories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	includeArchived := false
+	if rawArch := strings.TrimSpace(r.URL.Query().Get("include_archived")); rawArch != "" {
+		parsed, err := strconv.ParseBool(rawArch)
+		if err != nil {
+			WriteError(w, r, BadRequest(CodeInvalidFilter, "invalid include_archived filter", FieldError{
+				Name:   "include_archived",
+				Reason: "must be true or false",
+			}))
+			return
+		}
+		includeArchived = parsed
+	}
+
 	if h.categories == nil {
 		WriteError(w, r, ServiceUnavailable("categories service is unavailable"))
 		return
 	}
 
 	records, hasMore, err := h.categories.ListCategories(r.Context(), p.FamilyID, CategoryListFilter{
-		Type:   catType,
-		Limit:  page.Limit,
-		Cursor: page.Cursor,
+		Type:            catType,
+		IncludeArchived: includeArchived,
+		Limit:           page.Limit,
+		Cursor:          page.Cursor,
 	})
 	if err != nil {
 		WriteError(w, r, err)
@@ -243,16 +259,23 @@ func (h *Handler) HandleListCategories(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]CategoryDTO, 0, len(records))
 	for _, rec := range records {
+		var archAt *time.Time
+		if rec.ArchivedAt != nil {
+			u := rec.ArchivedAt.UTC()
+			archAt = &u
+		}
 		items = append(items, CategoryDTO{
-			ID:        rec.ID,
-			ParentID:  rec.ParentID,
-			Name:      rec.Name,
-			Type:      rec.Type,
-			Icon:      rec.Icon,
-			Color:     rec.Color,
-			IsSystem:  rec.IsSystem,
-			CreatedAt: rec.CreatedAt.UTC(),
-			UpdatedAt: rec.UpdatedAt.UTC(),
+			ID:         rec.ID,
+			ParentID:   rec.ParentID,
+			Name:       rec.Name,
+			Type:       rec.Type,
+			Icon:       rec.Icon,
+			Color:      rec.Color,
+			IsSystem:   rec.IsSystem,
+			IsArchived: rec.IsArchived,
+			ArchivedAt: archAt,
+			CreatedAt:  rec.CreatedAt.UTC(),
+			UpdatedAt:  rec.UpdatedAt.UTC(),
 		})
 	}
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Family Finance REST API (Implemented v1 Surface)
-  version: 1.2.0-stage4.2
+  version: 1.3.0-stage4.3
   description: >
     Authoritative OpenAPI 3.1 specification for currently implemented /api/v1 endpoints in Family Finance.
     All monetary values are represented as signed 64-bit integer minor units (e.g. kopeks, cents) with an
@@ -932,9 +932,9 @@ paths:
     get:
       summary: List family categories with deterministic keyset pagination
       description: >
-        Returns categories belonging to the authenticated family ordered deterministically by
-        is_system DESC, name ASC, id ASC. Supports bounded keyset pagination (1..100 items) and
-        strictly allowlisted type filtering.
+        Returns active (non-archived) categories belonging to the authenticated family by default,
+        ordered deterministically by is_system DESC, name ASC, id ASC. Pass include_archived=true
+        for historical contexts. Allowed roles: owner, partner, viewer.
       operationId: listCategoriesV1
       tags: [Categories]
       parameters:
@@ -948,6 +948,13 @@ paths:
           schema:
             type: string
             enum: [expense, income, transfer]
+        - name: include_archived
+          in: query
+          required: false
+          description: Include soft-archived categories (default false)
+          schema:
+            type: boolean
+            default: false
       responses:
         '200':
           description: Paginated list of family categories
@@ -965,13 +972,166 @@ paths:
         '403':
           $ref: '#/components/responses/ProblemDetails'
 
+    post:
+      summary: Create a custom family category
+      description: >
+        Creates a non-system custom category inside the authenticated family. Validates parent existence,
+        tenant ownership, non-archived parent, type match, and maximum hierarchy depth (3). Requires
+        Idempotency-Key header for crash-safe atomic replay. Allowed roles: owner, partner.
+      operationId: createCategoryV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCategoryRequest'
+      responses:
+        '201':
+          description: Custom category created (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /categories/{id}:
+    get:
+      summary: Get category details by ID (including archived categories for historical context)
+      operationId: getCategoryV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Category details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+    patch:
+      summary: Update a non-system, non-archived custom category
+      description: >
+        Updates name, type, icon, color, or parent_id of a custom category under tenant category locks.
+        Rejects system categories (403), archived categories or archived parents (409), parent cycles (422),
+        and hierarchy depth > 3 (422). Allowed roles: owner, partner.
+      operationId: updateCategoryV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCategoryRequest'
+      responses:
+        '200':
+          description: Updated custom category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+    delete:
+      summary: Soft-archive a custom category (owner-only; alias of POST /categories/{id}/archive)
+      description: >
+        Owner-only soft-archival of a custom category. Never physically deletes or cascades child categories,
+        categorization rules, or historical accounting entries. System categories are protected (403).
+      operationId: deleteCategoryV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Archived category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /categories/{id}/archive:
+    post:
+      summary: Soft-archive a custom category (owner-only)
+      description: >
+        Marks a custom category as archived (is_archived=true, archived_at=NOW()) without deleting historical
+        accounting entries, categorization rules, or child categories. Archived categories remain visible in
+        historical analytics and detail views, and are rejected for new assignments. Allowed roles: owner only.
+      operationId: archiveCategoryV1
+      tags: [Categories]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Archived category
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategoryDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
   /rules:
     get:
       summary: List family categorization rules with deterministic keyset pagination
       description: >
         Delegates to categorizer.Service.ListRules and returns rules ordered deterministically by
         priority ASC, created_at ASC, id ASC. Supports allowlisted filters (scope, rule_type, is_active)
-        and bounded keyset pagination (1..100 items).
+        and bounded keyset pagination (1..100 items). Allowed roles: owner, partner, viewer.
       operationId: listRulesV1
       tags: [Rules]
       parameters:
@@ -1017,6 +1177,373 @@ paths:
         '403':
           $ref: '#/components/responses/ProblemDetails'
 
+    post:
+      summary: Create a categorization rule
+      description: >
+        Creates a deterministic categorization rule via categorizer.Service.CreateRuleTx atomically with
+        persistent Idempotency-Key storage. Rejects archived target categories (409) and cross-account partner
+        rules (403). Does not recategorize historical entries unless apply_retroactively=true. Allowed roles: owner, partner.
+      operationId: createRuleV1
+      tags: [Rules]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRuleRequest'
+      responses:
+        '201':
+          description: Rule created (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategorizationRuleDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /rules/{id}:
+    get:
+      summary: Get categorization rule details by ID
+      operationId: getRuleV1
+      tags: [Rules]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Rule details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategorizationRuleDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+    patch:
+      summary: Update or enable/disable a categorization rule
+      description: >
+        Updates mutable rule properties or toggles is_active via categorizer.Service.UpdateRuleTx.
+        Personal scope='user' rules can only be modified by their creator (403 otherwise). Never overwrites
+        manual category overrides on historical entries. Allowed roles: owner, partner.
+      operationId: updateRuleV1
+      tags: [Rules]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRuleRequest'
+      responses:
+        '200':
+          description: Rule updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CategorizationRuleDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+    delete:
+      summary: Delete a categorization rule
+      description: >
+        Deletes a categorization rule via categorizer.Service.DeleteRule. Preserves manual category overrides
+        and historical entries (FK ON DELETE SET NULL on categorized_by_rule_id). Personal scope='user' rules
+        can only be deleted by their creator. Allowed roles: owner, partner.
+      operationId: deleteRuleV1
+      tags: [Rules]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '204':
+          description: Rule deleted
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transactions/entries/{id}/category:
+    patch:
+      summary: Set or clear manual category override on an accounting entry
+      description: >
+        Assigns category_id with category_source='manual' via categorizer.Service.SetManualCategoryTx, or clears
+        the override when category_id is null. Rejects archived categories (409) and cross-account edits by partners (403).
+        Preserves immutable bank transaction evidence, amount, and currency. Allowed roles: owner, partner.
+      operationId: setEntryCategoryV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetEntryCategoryRequest'
+      responses:
+        '200':
+          description: Updated accounting entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryMutationDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+    delete:
+      summary: Clear manual category override on an accounting entry
+      description: >
+        Clears category_id to null and resets category_source='none' on the target accounting entry.
+        Allowed roles: owner, partner (own accounts only for partner).
+      operationId: clearEntryCategoryV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '200':
+          description: Updated uncategorized accounting entry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryMutationDTO'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /manual-transactions:
+    post:
+      summary: Create a manual accounting transaction
+      description: >
+        Atomically creates a manual accounting_entries record (bank_transaction_id IS NULL, is_manual=true)
+        with persistent Idempotency-Key enforcement. Enforces exact int64 minor units, currency match with account,
+        sign consistency with classification, active account and category validation, and audit logging.
+        Allowed roles: owner, partner (own accounts only for partner).
+      operationId: createManualTransactionV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateManualTransactionRequest'
+      responses:
+        '201':
+          description: Manual transaction created (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryMutationDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /manual-transactions/{id}:
+    patch:
+      summary: Update a manual accounting transaction
+      description: >
+        Updates editable fields of a manual accounting entry. Bank-backed transactions are strictly immutable
+        and rejected with 409 BANK_TRANSACTION_IMMUTABLE. Allowed roles: owner, partner (own entries/accounts only).
+      operationId: updateManualTransactionV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateManualTransactionRequest'
+      responses:
+        '200':
+          description: Updated manual transaction
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntryMutationDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+    delete:
+      summary: Delete a manual accounting transaction
+      description: >
+        Atomically deletes a manual accounting entry after writing a full pre-deletion audit snapshot.
+        Bank-backed transactions are strictly rejected with 409 BANK_TRANSACTION_IMMUTABLE.
+        Allowed roles: owner, partner (own entries/accounts only).
+      operationId: deleteManualTransactionV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+      responses:
+        '204':
+          description: Manual transaction deleted
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transactions/{id}/splits:
+    put:
+      summary: Atomically create or replace splits on a posted bank transaction
+      description: >
+        Replaces accounting entries on a posted, non-transfer-confirmed bank transaction with 2..50 split lines
+        whose exact int64 minor-unit sum reconciles with bank_transactions.account_amount_minor (verified by both
+        overflow-safe integer arithmetic and PostgreSQL deferred trigger trg_split_sum_entries_deferred).
+        Requires Idempotency-Key. Preserves immutable bank_transactions evidence. Allowed roles: owner, partner (own accounts only).
+      operationId: replaceTransactionSplitsV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplaceSplitsRequest'
+      responses:
+        '200':
+          description: Reconciled transaction splits (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionSplitsDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+    delete:
+      summary: Atomically remove splits and collapse back to a single accounting entry
+      description: >
+        Collapses split entries on a bank transaction back into a single is_split=false accounting entry matching
+        bank_transactions.account_amount_minor. Requires Idempotency-Key. Allowed roles: owner, partner (own accounts only).
+      operationId: removeTransactionSplitsV1
+      tags: [Transactions]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Collapsed single accounting entry (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionSplitsDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
   /transfers/suggested:
     get:
       summary: List pending suggested transfer matches requiring user confirmation
@@ -1045,6 +1572,130 @@ paths:
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transfers/{id}/confirm:
+    post:
+      summary: Confirm a suggested or auto-confirmed transfer match
+      description: >
+        Delegates to transfermatch.Service.ConfirmMatchTx atomically with persistent Idempotency-Key storage.
+        Links both legs' accounting_entries non-destructively (preserving categories & comments). Rejects
+        terminal rejected matches with 409. Allowed roles: owner, partner (own accounts only).
+      operationId: confirmTransferV1
+      tags: [Transfers]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Confirmed transfer match (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferMatchDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transfers/{id}/reject:
+    post:
+      summary: Reject and unlink a transfer match
+      description: >
+        Executes atomic 5-step non-destructive rejection via transfermatch.Service.RejectMatchTx with persistent
+        Idempotency-Key storage: persists symmetric transfer_rejections memory, unlinks accounting_entries,
+        marks status='rejected', and writes audit_logs. Allowed roles: owner, partner (own accounts only).
+      operationId: rejectTransferV1
+      tags: [Transfers]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectTransferRequest'
+      responses:
+        '200':
+          description: Rejected transfer match (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferMatchDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /transfers/manual-link:
+    post:
+      summary: Manually link two posted bank transactions as an internal transfer
+      description: >
+        Creates a Tier 3 manually confirmed transfer match via transfermatch.Service.ManualLinkTx atomically
+        with persistent Idempotency-Key storage. Validates distinct accounts within the authenticated family,
+        outflow (<0) to inflow (>0), posted status, no duplicate active links, and exact int64 fee_minor.
+        Allowed roles: owner, partner (own accounts only).
+      operationId: manualLinkTransferV1
+      tags: [Transfers]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualLinkTransferRequest'
+      responses:
+        '201':
+          description: Manually linked transfer match created (or replayed)
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferMatchDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
           $ref: '#/components/responses/ProblemDetails'
 
   # =========================================================================
@@ -1252,8 +1903,27 @@ components:
         type: string
         pattern: '^[A-Za-z0-9._-]{1,64}$'
         example: "req-00000000-0000-4000-8000-000000000001"
+    IdempotencyReplayed:
+      description: Set to "true" when a response is replayed from the persistent PostgreSQL idempotency ledger.
+      schema:
+        type: string
+        enum: ["true"]
 
   parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >
+        Client-supplied idempotency key (1..128 printable ASCII characters 0x21-0x7E, no whitespace or control
+        characters). Scoped by (family_id, user_id, route_key, SHA256(key)) with 24-hour TTL. Replaying with an
+        identical canonical request returns the original 2xx response with Idempotency-Replayed: true; reusing
+        the key with a different payload returns 409 IDEMPOTENCY_CONFLICT.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[\x21-\x7E]{1,128}$'
     XFamilyID:
       name: X-Family-ID
       in: header
@@ -1663,7 +2333,7 @@ components:
 
     CategoryDTO:
       type: object
-      required: [id, name, type, is_system, created_at, updated_at]
+      required: [id, name, type, is_system, is_archived, created_at, updated_at]
       properties:
         id:
           type: string
@@ -1685,6 +2355,11 @@ components:
           example: "#2E7D32"
         is_system:
           type: boolean
+        is_archived:
+          type: boolean
+        archived_at:
+          type: [string, "null"]
+          format: date-time
         created_at:
           type: string
           format: date-time
@@ -2522,3 +3197,371 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AccountCurrencySummaryDTO'
+
+    # =========================================================================
+    # Stage 4.3 Financial Mutation Schemas
+    # =========================================================================
+    EntryMutationDTO:
+      type: object
+      required: [id, account_id, category_source, amount_minor, currency, classification, beneficiary_type, entry_time, is_split, is_manual, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        bank_transaction_id:
+          type: [string, "null"]
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        category_source:
+          type: string
+          enum: [none, manual, rule, mcc_default, keyword, fallback]
+        categorized_by_rule_id:
+          type: [string, "null"]
+          format: uuid
+        categorization_reason:
+          type: [string, "null"]
+        categorized_at:
+          type: [string, "null"]
+          format: date-time
+        transfer_match_id:
+          type: [string, "null"]
+          format: uuid
+        amount_minor:
+          type: integer
+          format: int64
+          example: -35000
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        classification:
+          type: string
+          enum: [expense, income, transfer, debt_repayment, excluded]
+        payer_user_id:
+          type: [string, "null"]
+          format: uuid
+        beneficiary_type:
+          type: string
+          enum: [household, partner_a, partner_b, child, other]
+        entry_time:
+          type: string
+          format: date-time
+        user_comment:
+          type: [string, "null"]
+        is_split:
+          type: boolean
+        is_manual:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    TransactionSplitsDTO:
+      type: object
+      required: [bank_transaction_id, account_id, total_amount_minor, currency, is_split, entries]
+      properties:
+        bank_transaction_id:
+          type: string
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        total_amount_minor:
+          type: integer
+          format: int64
+          example: -100000
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        is_split:
+          type: boolean
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryMutationDTO'
+
+    SetEntryCategoryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        reason:
+          type: string
+          maxLength: 500
+
+    CreateRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [category_id, rule_type]
+      properties:
+        category_id:
+          type: string
+          format: uuid
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        scope:
+          type: string
+          enum: [family, user]
+        account_id:
+          type: [string, "null"]
+          format: uuid
+        direction:
+          type: string
+          enum: [any, debit, credit]
+        rule_type:
+          type: string
+          enum: [merchant_name_exact, merchant_name_contains, mcc_code, description_regex, amount_range]
+        match_value:
+          type: string
+          maxLength: 255
+        min_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        max_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        currency:
+          type: [string, "null"]
+          pattern: '^[A-Z]{3}$'
+        is_active:
+          type: boolean
+        apply_retroactively:
+          type: boolean
+          default: false
+
+    UpdateRuleRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        category_id:
+          type: string
+          format: uuid
+        priority:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        scope:
+          type: string
+          enum: [family, user]
+        account_id:
+          type: [string, "null"]
+          format: uuid
+        clear_account_id:
+          type: boolean
+        direction:
+          type: string
+          enum: [any, debit, credit]
+        rule_type:
+          type: string
+          enum: [merchant_name_exact, merchant_name_contains, mcc_code, description_regex, amount_range]
+        match_value:
+          type: string
+          maxLength: 255
+        min_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        clear_min_amount:
+          type: boolean
+        max_amount_minor:
+          type: [integer, "null"]
+          format: int64
+        clear_max_amount:
+          type: boolean
+        currency:
+          type: [string, "null"]
+          pattern: '^[A-Z]{3}$'
+        clear_currency:
+          type: boolean
+        is_active:
+          type: boolean
+        apply_retroactively:
+          type: boolean
+          default: false
+
+    CreateManualTransactionRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id, amount_minor, currency, classification, entry_time]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        amount_minor:
+          type: integer
+          format: int64
+          example: -35000
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          example: "RUB"
+        classification:
+          type: string
+          enum: [expense, income, excluded]
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        payer_user_id:
+          type: [string, "null"]
+          format: uuid
+        beneficiary_type:
+          type: string
+          enum: [household, partner_a, partner_b, child, other]
+        entry_time:
+          type: string
+          format: date-time
+        user_comment:
+          type: [string, "null"]
+          maxLength: 1000
+
+    UpdateManualTransactionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        amount_minor:
+          type: integer
+          format: int64
+        classification:
+          type: string
+          enum: [expense, income, excluded]
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        clear_category:
+          type: boolean
+        payer_user_id:
+          type: [string, "null"]
+          format: uuid
+        beneficiary_type:
+          type: string
+          enum: [household, partner_a, partner_b, child, other]
+        entry_time:
+          type: string
+          format: date-time
+        user_comment:
+          type: [string, "null"]
+          maxLength: 1000
+
+    SplitItemRequest:
+      type: object
+      additionalProperties: false
+      required: [amount_minor]
+      properties:
+        amount_minor:
+          type: integer
+          format: int64
+          example: -40000
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        classification:
+          type: string
+          enum: [expense, income, excluded]
+        payer_user_id:
+          type: [string, "null"]
+          format: uuid
+        beneficiary_type:
+          type: string
+          enum: [household, partner_a, partner_b, child, other]
+        user_comment:
+          type: [string, "null"]
+          maxLength: 1000
+
+    ReplaceSplitsRequest:
+      type: object
+      additionalProperties: false
+      required: [splits]
+      properties:
+        splits:
+          type: array
+          minItems: 2
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/SplitItemRequest'
+
+    RejectTransferRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+
+    ManualLinkTransferRequest:
+      type: object
+      additionalProperties: false
+      required: [source_bank_transaction_id, destination_bank_transaction_id]
+      properties:
+        source_bank_transaction_id:
+          type: string
+          format: uuid
+        destination_bank_transaction_id:
+          type: string
+          format: uuid
+        fee_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+        reason:
+          type: string
+          maxLength: 500
+
+    CreateCategoryRequest:
+      type: object
+      additionalProperties: false
+      required: [name, type]
+      properties:
+        parent_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: "Organic Produce"
+        type:
+          type: string
+          enum: [expense, income, transfer]
+        icon:
+          type: [string, "null"]
+          maxLength: 50
+        color:
+          type: [string, "null"]
+          pattern: '^#[0-9A-Fa-f]{6}$'
+          example: "#2E7D32"
+
+    UpdateCategoryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        parent_id:
+          type: [string, "null"]
+          format: uuid
+        clear_parent:
+          type: boolean
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        type:
+          type: string
+          enum: [expense, income, transfer]
+        icon:
+          type: [string, "null"]
+          maxLength: 50
+        color:
+          type: [string, "null"]
+          pattern: '^#[0-9A-Fa-f]{6}$'

@@ -121,7 +121,7 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
-		"staged_lifecycle_overrides",
+		"staged_lifecycle_overrides", "idempotency_keys",
 	}
 	rows, err := pool.Query(ctx, `
 		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
@@ -255,6 +255,33 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 			ErrSuperuserProhibited, rolName, cardCount)
 	}
 
+	var idempCount int
+	err = pool.QueryRow(ctx, "SELECT count(*) FROM public.idempotency_keys").Scan(&idempCount)
+	if err != nil {
+		return fmt.Errorf("security validation control query on idempotency_keys failed: %w", err)
+	}
+	if idempCount > 0 {
+		return fmt.Errorf("%w: role %q bypassed RLS (returned %d idempotency_keys without tenant context)",
+			ErrSuperuserProhibited, rolName, idempCount)
+	}
+
+	// 7b. Assert least-privilege grants on public.idempotency_keys (SELECT, INSERT, DELETE only; no UPDATE)
+	for _, priv := range []string{"SELECT", "INSERT", "DELETE"} {
+		var hasPriv bool
+		err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.idempotency_keys', $1)", priv).Scan(&hasPriv)
+		if err != nil || !hasPriv {
+			return fmt.Errorf("application pool role %q missing required %s privilege on public.idempotency_keys", rolName, priv)
+		}
+	}
+	var canUpdateIdemp bool
+	err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.idempotency_keys', 'UPDATE')").Scan(&canUpdateIdemp)
+	if err != nil {
+		return fmt.Errorf("failed to check UPDATE privilege on public.idempotency_keys: %w", err)
+	}
+	if canUpdateIdemp {
+		return fmt.Errorf("SECURITY VIOLATION: application pool role %q must NOT have UPDATE on public.idempotency_keys", rolName)
+	}
+
 	// 8. Assert application role cannot claim worker jobs
 	var canClaimWorkerJob bool
 	err = pool.QueryRow(ctx, `
@@ -350,7 +377,7 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
-		"staged_lifecycle_overrides",
+		"staged_lifecycle_overrides", "idempotency_keys",
 	}
 	var unforcedCount int
 	err = pool.QueryRow(ctx, `
@@ -425,6 +452,17 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if canExecAuthHelper {
 		return fmt.Errorf("SECURITY VIOLATION: worker role %q must NOT have EXECUTE on auth_sec.get_current_user_family_ids", rolName)
+	}
+
+	for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE"} {
+		var hasIdempPriv bool
+		err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.idempotency_keys', $1)", priv).Scan(&hasIdempPriv)
+		if err != nil {
+			return fmt.Errorf("failed to check worker %s privilege on public.idempotency_keys: %w", priv, err)
+		}
+		if hasIdempPriv {
+			return fmt.Errorf("SECURITY VIOLATION: worker role %q must NOT have %s on public.idempotency_keys", rolName, priv)
+		}
 	}
 
 	// 8. Control queries: verify fail-closed deny-all when tenant context is unset
@@ -878,6 +916,16 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 			Cmd:        "SELECT",
 			Qual:       "(family_id = get_current_family_id())",
 			WithCheck:  "",
+		},
+		// 18. idempotency_keys
+		{
+			TableName:  "idempotency_keys",
+			PolicyName: "rls_idempotency_keys_app",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_app"},
+			Cmd:        "ALL",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "(family_id = get_current_family_id())",
 		},
 	}
 
