@@ -245,9 +245,9 @@ func TestStage6B13_Finding002_Priority1DuplicateExternalIDAndPendingUpdate(t *te
 		err := database.WithFamilyUserTx(ctx, appPool, famID, usrID, func(tx pgx.Tx) error {
 			var err error
 			staged3, err = MatchStagedRows(ctx, tx, famID, accID, bID, []StagedRowDTO{
-				{RowIndex: 1, SourceExternalID: sptr("EXT-P1"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "posted", OperationType: "purchase", RawDescription: "Nordic Shop"},
-				{RowIndex: 2, SourceExternalID: sptr("EXT-P1"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "posted", OperationType: "purchase", RawDescription: "Nordic Shop"},
-				{RowIndex: 3, SourceExternalID: sptr("EXT-P1"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "cancelled", OperationType: "purchase", RawDescription: "Nordic Shop"},
+				{RowIndex: 1, SourceExternalID: sptr("EXT-P1"), CardMask: sptr("*1234"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "posted", OperationType: "purchase", RawDescription: "Nordic Shop"},
+				{RowIndex: 2, SourceExternalID: sptr("EXT-P1"), CardMask: sptr("*1234"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "posted", OperationType: "purchase", RawDescription: "Nordic Shop"},
+				{RowIndex: 3, SourceExternalID: sptr("EXT-P1"), CardMask: sptr("*1234"), TransactionTime: txTime, SettledTime: &settledTime, AmountMinor: -30000, Currency: "RUB", AccountAmountMinor: -30000, AccountCurrency: "RUB", BookingStatus: "cancelled", OperationType: "purchase", RawDescription: "Nordic Shop"},
 			})
 			if err != nil {
 				return err

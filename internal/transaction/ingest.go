@@ -1,12 +1,14 @@
 package transaction
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -82,6 +84,15 @@ func PreserveRawPayload(
 // IngestBatch processes and persists a batch of normalized canonical bank transactions.
 // Executes multi-priority deduplication (ExternalID -> ExternalAuthID -> Synthetic Fingerprint),
 // lifecycle transitions, and provisions the default unsplit accounting entry in the same transaction.
+//
+// Global lock-order invariant:
+//
+//	Before acquiring any bank_transactions row lock or executing inserts/updates that take implicit
+//	FK KEY SHARE locks on public.accounts, IngestBatch resolves all distinct target account IDs,
+//	sorts them deterministically by UUID, and locks every target account row FOR UPDATE in ascending
+//	id order under tenant RLS. This enforces the canonical hierarchy:
+//	  statement_import_batches -> accounts -> bank_transactions -> accounting_entries
+//	eliminating cross-package AB-BA deadlocks with statement.Service.PromoteBatch and Migration 000023.
 func IngestBatch(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -94,6 +105,66 @@ func IngestBatch(
 	ownerUserID uuid.UUID,
 ) (*SyncStats, error) {
 	stats := &SyncStats{}
+	if len(transactions) == 0 {
+		return stats, nil
+	}
+
+	// 0. Enforce global account-first lock order BEFORE any bank_transactions lock or mutation.
+	//    Validate every target account exists in accountMap, deduplicate, sort by UUID bytes
+	//    (matching PostgreSQL ORDER BY id ASC), and lock all target accounts atomically FOR UPDATE
+	//    under family_id + RLS ownership checks.
+	distinctAccountSet := make(map[uuid.UUID]struct{}, len(accountMap))
+	distinctAccountIDs := make([]uuid.UUID, 0, len(accountMap))
+	for _, dto := range transactions {
+		accountID, ok := accountMap[dto.AccountExternalID]
+		if !ok || accountID == uuid.Nil {
+			return nil, fmt.Errorf("%w: account external id %q", ErrAccountNotFound, dto.AccountExternalID)
+		}
+		if _, seen := distinctAccountSet[accountID]; !seen {
+			distinctAccountSet[accountID] = struct{}{}
+			distinctAccountIDs = append(distinctAccountIDs, accountID)
+		}
+	}
+	sort.Slice(distinctAccountIDs, func(i, j int) bool {
+		return bytes.Compare(distinctAccountIDs[i][:], distinctAccountIDs[j][:]) < 0
+	})
+	accountIDStrings := make([]string, len(distinctAccountIDs))
+	for i, id := range distinctAccountIDs {
+		accountIDStrings[i] = id.String()
+	}
+
+	lockRows, err := tx.Query(ctx, `
+		SELECT id
+		FROM public.accounts
+		WHERE family_id = $1 AND id = ANY($2::uuid[])
+		ORDER BY id ASC
+		FOR UPDATE
+	`, familyID, accountIDStrings)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire account-first locks: %w", err)
+	}
+	lockedCount := 0
+	for lockRows.Next() {
+		var lockedID uuid.UUID
+		if err := lockRows.Scan(&lockedID); err != nil {
+			lockRows.Close()
+			return nil, fmt.Errorf("failed to scan locked account id: %w", err)
+		}
+		if _, expected := distinctAccountSet[lockedID]; !expected {
+			lockRows.Close()
+			return nil, fmt.Errorf("%w: unexpected account %s returned under lock", ErrAccountNotFound, lockedID)
+		}
+		lockedCount++
+	}
+	if err := lockRows.Err(); err != nil {
+		lockRows.Close()
+		return nil, fmt.Errorf("error iterating locked accounts: %w", err)
+	}
+	lockRows.Close()
+	if lockedCount != len(distinctAccountIDs) {
+		return nil, fmt.Errorf("%w: locked %d of %d target accounts for family %s", ErrAccountNotFound, lockedCount, len(distinctAccountIDs), familyID)
+	}
+
 	batchFingerprintCount := make(map[string]int)
 
 	for _, dto := range transactions {

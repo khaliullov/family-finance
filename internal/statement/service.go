@@ -68,6 +68,93 @@ func recordAuditEvent(ctx context.Context, tx DBTX, familyID uuid.UUID, userID *
 	return err
 }
 
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func formatOptTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// computeStagedIdentityDigest computes a deterministic SHA-256 digest over the identity-bearing
+// attributes of a staged row so PromoteBatch can detect post-review tampering or drift.
+func computeStagedIdentityDigest(row *StagedBankTransaction) string {
+	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%d|%s|%s|%s|%s",
+		strings.TrimSpace(derefStr(row.SourceExternalID)),
+		strings.TrimSpace(derefStr(row.CardMask)),
+		row.TransactionTime.UTC().Format(time.RFC3339Nano),
+		formatOptTime(row.SettledTime),
+		row.AmountMinor,
+		strings.ToUpper(strings.TrimSpace(row.Currency)),
+		row.AccountAmountMinor,
+		strings.ToUpper(strings.TrimSpace(row.AccountCurrency)),
+		strings.ToLower(strings.TrimSpace(row.BookingStatus)),
+		row.RawDescription,
+		derefStr(row.MerchantName),
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// computeExistingTxIdentityDigest computes a deterministic SHA-256 digest over the live
+// identity-bearing attributes of a target bank_transaction (excluding booking_status so
+// concurrent pending -> cancelled reconciliation can check status explicitly).
+func computeExistingTxIdentityDigest(ex *externalIDExistingTx) string {
+	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%d|%s|%s|%s",
+		ex.id.String(),
+		strings.TrimSpace(derefStr(ex.externalID)),
+		strings.TrimSpace(derefStr(ex.cardMask)),
+		ex.transactionTime.UTC().Format(time.RFC3339Nano),
+		ex.amountMinor,
+		strings.ToUpper(strings.TrimSpace(ex.currency)),
+		ex.accountAmountMinor,
+		strings.ToUpper(strings.TrimSpace(ex.accountCurrency)),
+		ex.rawDescription,
+		derefStr(ex.merchantName),
+	)
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+// hasAuditedManualLifecycleOverride verifies whether a family user explicitly linked this exact
+// staged row snapshot to this exact target bank_transaction snapshot via UpdateStagedRow.
+// Any post-review mutation to either staged row or target bank_transaction invalidates the digest
+// and forces full strict promotion-time identity revalidation.
+func hasAuditedManualLifecycleOverride(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID uuid.UUID,
+	row *StagedBankTransaction,
+	ex *externalIDExistingTx,
+	action string,
+) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM public.audit_logs
+			WHERE family_id = $1
+			  AND entity_type = 'staged_bank_transaction'
+			  AND entity_id = $2
+			  AND action = 'staged_row_updated'
+			  AND new_values->>'resolution_action' = $3
+			  AND new_values->>'matched_existing_tx_id' = $4
+			  AND new_values->>'staged_identity_digest' = $5
+			  AND new_values->>'target_identity_digest' = $6
+		)
+	`, familyID, row.ID, action, ex.id.String(), computeStagedIdentityDigest(row), computeExistingTxIdentityDigest(ex)).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 // UploadAndStage validates the uploaded document, encrypts and stores it, executes format parsing,
 // evaluates balance reconciliation, executes deduplication matching, and stages transactions in the buffer.
 func (s *Service) UploadAndStage(
@@ -620,16 +707,29 @@ func (s *Service) UpdateStagedRow(
 			return err
 		}
 
-		// 11. Audit log
-		_ = recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", rowID, "staged_row_updated", map[string]any{
-			"category_id":       row.CategoryID,
-			"operation_type":    row.OperationType,
-			"resolution_action": row.ResolutionAction,
-		}, map[string]any{
-			"category_id":       req.CategoryID,
-			"operation_type":    req.OperationType,
-			"resolution_action": req.ResolutionAction,
-		})
+		// 11. Audit log (binding manual lifecycle links to exact staged & target snapshots)
+		newAuditValues := map[string]any{
+			"category_id":            req.CategoryID,
+			"operation_type":         req.OperationType,
+			"resolution_action":      req.ResolutionAction,
+			"matched_existing_tx_id": targetTxID,
+			"staged_identity_digest": computeStagedIdentityDigest(row),
+		}
+		if targetTxID != nil && targetAction != nil && (*targetAction == ResolutionActionApplySettlement || *targetAction == ResolutionActionReleasePending) {
+			if targetEx, lookupErr := lookupExistingTxByID(ctx, tx, familyID, row.AccountID, *targetTxID); lookupErr == nil {
+				newAuditValues["target_identity_digest"] = computeExistingTxIdentityDigest(targetEx)
+			} else if !errors.Is(lookupErr, pgx.ErrNoRows) {
+				return fmt.Errorf("failed to snapshot target transaction identity for audit: %w", lookupErr)
+			}
+		}
+		if err := recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", rowID, "staged_row_updated", map[string]any{
+			"category_id":            row.CategoryID,
+			"operation_type":         row.OperationType,
+			"resolution_action":      row.ResolutionAction,
+			"matched_existing_tx_id": row.MatchedExistingTxID,
+		}, newAuditValues); err != nil {
+			return fmt.Errorf("failed to record staged row update audit event: %w", err)
+		}
 
 		return nil
 	})
@@ -1083,6 +1183,16 @@ func (s *Service) PromoteBatch(
 			return fmt.Errorf("failed to lock target account: %w", err)
 		}
 
+		// Determine multi-card status under accounts FOR UPDATE lock for promotion-time identity revalidation.
+		stagedCardDTOs := make([]StagedRowDTO, len(stagedRows))
+		for idx, sr := range stagedRows {
+			stagedCardDTOs[idx] = StagedRowDTO{CardMask: sr.CardMask}
+		}
+		multiCardAccount, err := accountHasMultipleCards(ctx, tx, familyID, accountID, stagedCardDTOs)
+		if err != nil {
+			return fmt.Errorf("failed to evaluate account multi-card status during promotion: %w", err)
+		}
+
 		// 5. Promote Staged Rows
 		// Under the account FOR UPDATE lock and BEFORE inserting any row from this batch,
 		// eagerly snapshot pre-existing fingerprint matches for every distinct fingerprint
@@ -1356,8 +1466,38 @@ func (s *Service) PromoteBatch(
 
 			case ResolutionActionApplySettlement:
 				if row.MatchedExistingTxID == nil {
-					return fmt.Errorf("cannot apply settlement for row %d: missing matched existing transaction ID", row.RowIndex)
+					return fmt.Errorf("%w: cannot apply settlement for row %d: missing matched existing transaction ID", ErrUnresolvedStagedRows, row.RowIndex)
 				}
+
+				// Independent promotion-time identity & lifecycle revalidation under accounts FOR UPDATE.
+				// Staging-time decisions alone are never sufficient evidence for promotion.
+				targetEx, err := lookupExistingTxByID(ctx, tx, familyID, accountID, *row.MatchedExistingTxID)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return fmt.Errorf("%w: target pending transaction %s not found for row %d", ErrUnresolvedStagedRows, *row.MatchedExistingTxID, row.RowIndex)
+					}
+					return fmt.Errorf("failed to revalidate settlement target for row %d: %w", row.RowIndex, err)
+				}
+				if targetEx.bookingStatus != "pending" {
+					return fmt.Errorf("%w: target transaction %s is in status %s (expected pending) for row %d", ErrUnresolvedStagedRows, targetEx.id, targetEx.bookingStatus, row.RowIndex)
+				}
+				if externalIDsConflict(row.SourceExternalID, targetEx.externalID) ||
+					!strings.EqualFold(strings.TrimSpace(targetEx.accountCurrency), strings.TrimSpace(row.AccountCurrency)) ||
+					(targetEx.accountAmountMinor < 0 && row.AccountAmountMinor > 0) ||
+					(targetEx.accountAmountMinor > 0 && row.AccountAmountMinor < 0) {
+					return fmt.Errorf("%w: promotion-time settlement invariant conflict for row %d against target %s", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id)
+				}
+				manualOverride, err := hasAuditedManualLifecycleOverride(ctx, tx, familyID, &row, targetEx, ResolutionActionApplySettlement)
+				if err != nil {
+					return fmt.Errorf("failed to verify manual settlement override for row %d: %w", row.RowIndex, err)
+				}
+				if !manualOverride {
+					strictOneSidedCard := (row.SourceExternalID != nil && strings.TrimSpace(*row.SourceExternalID) != "") || multiCardAccount
+					if ok, reason := evaluatePendingToPostedIdentity(targetEx, &row, strictOneSidedCard); !ok {
+						return fmt.Errorf("%w: promotion-time settlement identity revalidation failed for row %d (%s)", ErrUnresolvedStagedRows, row.RowIndex, reason)
+					}
+				}
+
 				settledTime := row.TransactionTime
 				if row.SettledTime != nil && !row.SettledTime.IsZero() {
 					settledTime = *row.SettledTime
@@ -1375,7 +1515,7 @@ func (s *Service) PromoteBatch(
 				)
 
 				// Execute atomic transition via SECURITY DEFINER routine passing posted fingerprint alias
-				_, err := tx.Exec(ctx, `
+				_, err = tx.Exec(ctx, `
 					SELECT public.settle_pending_bank_transaction($1, $2, $3, $4, $5, $6, $7)
 				`, familyID, accountID, *row.MatchedExistingTxID, settledTime, row.AccountAmountMinor, row.SourceExternalID, postedFp)
 				if err != nil {
@@ -1385,7 +1525,35 @@ func (s *Service) PromoteBatch(
 
 			case ResolutionActionReleasePending:
 				if row.MatchedExistingTxID == nil {
-					return fmt.Errorf("cannot release pending hold for row %d: missing matched existing transaction ID", row.RowIndex)
+					return fmt.Errorf("%w: cannot release pending hold for row %d: missing matched existing transaction ID", ErrUnresolvedStagedRows, row.RowIndex)
+				}
+
+				// Independent promotion-time cancellation identity & lifecycle revalidation under accounts FOR UPDATE.
+				targetEx, err := lookupExistingTxByID(ctx, tx, familyID, accountID, *row.MatchedExistingTxID)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return fmt.Errorf("%w: target pending hold %s not found for row %d", ErrUnresolvedStagedRows, *row.MatchedExistingTxID, row.RowIndex)
+					}
+					return fmt.Errorf("failed to revalidate cancellation target for row %d: %w", row.RowIndex, err)
+				}
+				if targetEx.bookingStatus != "pending" && targetEx.bookingStatus != "cancelled" {
+					return fmt.Errorf("%w: target transaction %s is in status %s (expected pending or cancelled) for row %d", ErrUnresolvedStagedRows, targetEx.id, targetEx.bookingStatus, row.RowIndex)
+				}
+				if externalIDsConflict(row.SourceExternalID, targetEx.externalID) ||
+					!strings.EqualFold(strings.TrimSpace(targetEx.accountCurrency), strings.TrimSpace(row.AccountCurrency)) ||
+					(targetEx.accountAmountMinor < 0 && row.AccountAmountMinor > 0) ||
+					(targetEx.accountAmountMinor > 0 && row.AccountAmountMinor < 0) {
+					return fmt.Errorf("%w: promotion-time cancellation invariant conflict for row %d against target %s", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id)
+				}
+				manualOverride, err := hasAuditedManualLifecycleOverride(ctx, tx, familyID, &row, targetEx, ResolutionActionReleasePending)
+				if err != nil {
+					return fmt.Errorf("failed to verify manual cancellation override for row %d: %w", row.RowIndex, err)
+				}
+				if !manualOverride {
+					strictOneSidedCard := (row.SourceExternalID != nil && strings.TrimSpace(*row.SourceExternalID) != "") || multiCardAccount
+					if ok, reason := evaluatePendingToCancelledIdentity(targetEx, &row, true, strictOneSidedCard); !ok {
+						return fmt.Errorf("%w: promotion-time cancellation identity revalidation failed for row %d (%s)", ErrUnresolvedStagedRows, row.RowIndex, reason)
+					}
 				}
 
 				// Execute atomic account-locked cancellation via SECURITY DEFINER routine.
@@ -1393,7 +1561,7 @@ func (s *Service) PromoteBatch(
 				// iff the hold was already cancelled by another transaction (zero TOCTOU window).
 				// Fails closed with an error if the hold is already posted, missing, or mismatched.
 				var cancelledByUs bool
-				err := tx.QueryRow(ctx, `
+				err = tx.QueryRow(ctx, `
 					SELECT public.cancel_pending_bank_transaction_atomic($1, $2, $3)
 				`, familyID, accountID, *row.MatchedExistingTxID).Scan(&cancelledByUs)
 				if err != nil {

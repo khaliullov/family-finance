@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/bits"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -168,27 +170,33 @@ func hasCJKOrIdeograph(s string) bool {
 }
 
 // CanonicalizeUnicodeForMatching normalizes Unicode text deterministically at the canonical
-// tokenization/matching boundary:
+// merchant-matching boundary (strictly separate from CanonicalizeDescription and import fingerprints):
 //  1. Composes to Unicode NFC so decomposed Cyrillic sequences (e.g. Е+U+0308 -> Ё, И+U+0306 -> Й),
 //     Turkish dotted I (I+U+0307 -> İ), and decomposed Latin/Greek sequences unify cleanly.
 //  2. Lowercases the composed string (folding German ẞ -> ß and Turkish İ -> i).
-//  3. Preserves Cyrillic letters intact (retaining Cyrillic script semantics for ё, й, etc.)
-//     while folding accented and non-decomposing Latin letters (é/è/ê/ë -> e, ı -> i, ß -> ss,
-//     ø -> o, ł -> l, æ -> ae, œ -> oe, đ/ð -> d, þ -> th, ħ -> h, ŧ -> t, ŋ -> n, ƒ -> f, etc.)
-//     to base ASCII Latin letters, and accent-folding Greek letters (e.g. έ -> ε) while keeping
-//     all non-Latin/non-Cyrillic script letters intact so distinct foreign-script merchants never collide.
-//  4. Drops combining marks (Mn, Mc, Me) so combining marks never split words into fragments.
+//  3. Preserves Cyrillic letters intact (retaining Cyrillic script semantics for ё, й, etc.).
+//  4. Compatibility-folds non-ASCII Latin letters (accented, Fullwidth Latin Ｃａｆｅ, Latin ligatures,
+//     and non-decomposing Latin ı/ø/ł/ß/æ/œ/đ/ð/þ/ħ/ŧ/ŋ/ƒ/ſ/ĳ) via NFKD + explicit folds to ASCII
+//     Latin, accent-folds Greek letters (preserving Greek script), and NFKD-folds compatibility
+//     letters/digits (e.g. Mathematical Alphanumerics 𝐂𝐚𝐟𝐞, Fullwidth/Math digits ０..９) so
+//     compatibility forms cannot bypass category stop-word detection or homoglyph script checks.
+//  5. Drops combining marks (Mn, Mc, Me) so combining marks never split words into fragments.
 func CanonicalizeUnicodeForMatching(text string) string {
 	composed := strings.ToLower(norm.NFC.String(text))
 	var sb strings.Builder
 	sb.Grow(len(composed))
 	for _, r := range composed {
 		// Preserve Cyrillic letters intact (e.g. 'ё', 'й') for accurate script detection & transliteration
-		if r >= 0x0400 && r <= 0x04FF {
+		if (r >= 0x0400 && r <= 0x04FF) || unicode.Is(unicode.Cyrillic, r) {
 			sb.WriteRune(r)
 			continue
 		}
-		// Fold non-ASCII Latin letters (accented + non-decomposing Latin) to base ASCII Latin
+		// Skip orphan/combining marks so they cannot split words into fragments
+		if isCombiningMark(r) {
+			continue
+		}
+		// Fold non-ASCII Latin letters (accented, fullwidth Latin, compatibility ligatures, and
+		// non-decomposing Latin) to base ASCII Latin via NFKD + explicit folds.
 		if r > 0x7F && unicode.Is(unicode.Latin, r) {
 			switch r {
 			case 'ß':
@@ -220,7 +228,7 @@ func CanonicalizeUnicodeForMatching(text string) string {
 			case 'ĳ':
 				sb.WriteString("ij")
 			default:
-				for _, dr := range norm.NFD.String(string(r)) {
+				for _, dr := range strings.ToLower(norm.NFKD.String(string(r))) {
 					if !isCombiningMark(dr) {
 						sb.WriteRune(dr)
 					}
@@ -230,16 +238,28 @@ func CanonicalizeUnicodeForMatching(text string) string {
 		}
 		// Accent-fold Greek letters (e.g. 'έ' -> 'ε', 'ή' -> 'η') while preserving Greek script identity
 		if r > 0x7F && unicode.Is(unicode.Greek, r) {
-			for _, dr := range norm.NFD.String(string(r)) {
+			for _, dr := range strings.ToLower(norm.NFD.String(string(r))) {
 				if !isCombiningMark(dr) {
 					sb.WriteRune(dr)
 				}
 			}
 			continue
 		}
-		// Skip orphan/combining marks so they cannot split words into fragments
-		if isCombiningMark(r) {
-			continue
+		// Compatibility-fold mathematical alphanumeric letters (e.g. 𝐂𝐚𝐟𝐞 -> cafe, 𝛂 -> α) and
+		// compatibility decimal digits (e.g. ０..９, 𝟎..𝟗 -> 0..9) while leaving symbols (™, №, ℃)
+		// and distinct non-compatibility scripts (Cherokee, Devanagari, CJK, Deseret, etc.) intact.
+		if r > 0x7F && (unicode.IsLetter(r) || unicode.IsDigit(r)) &&
+			!unicode.Is(unicode.Han, r) && !unicode.Is(unicode.Hiragana, r) &&
+			!unicode.Is(unicode.Katakana, r) && !unicode.Is(unicode.Hangul, r) {
+			kd := norm.NFKD.String(string(r))
+			if kd != string(r) {
+				for _, dr := range strings.ToLower(kd) {
+					if !isCombiningMark(dr) {
+						sb.WriteRune(dr)
+					}
+				}
+				continue
+			}
 		}
 		sb.WriteRune(r)
 	}
@@ -252,6 +272,33 @@ func NormalizeForMatching(text string) string {
 	s = TransliterateRussianToLatin(s)
 	s = strings.ReplaceAll(s, "x", "ks")
 	return s
+}
+
+// isRawTokenRune reports whether r is a Unicode letter or decimal digit prior to compatibility/ligature
+// expansion. Combining marks are stripped before splitting so they neither break words nor inflate raw length.
+func isRawTokenRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		(r >= 0x0400 && r <= 0x04FF) ||
+		unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// splitRawPreExpansionTokens composes text to NFC, strips combining marks without performing any
+// 1-to-many ligature, compatibility, or transliteration expansion, and splits on non-letter/digit
+// boundaries. Measuring rune length on these raw tokens prevents single-character identifiers
+// ("ß", "æ", "œ", "þ", "ĳ", "ﬁ", "ﬂ", "X", "Я", "Щ", etc.) from bypassing the 2-rune minimum.
+func splitRawPreExpansionTokens(text string) []string {
+	nfc := norm.NFC.String(text)
+	var stripped strings.Builder
+	stripped.Grow(len(nfc))
+	for _, r := range nfc {
+		if isCombiningMark(r) {
+			continue
+		}
+		stripped.WriteRune(r)
+	}
+	return strings.FieldsFunc(stripped.String(), func(r rune) bool {
+		return !isRawTokenRune(r)
+	})
 }
 
 // isTokenRune reports whether r is a Unicode letter (ASCII Latin, Cyrillic, Greek, CJK, Non-BMP, etc.)
@@ -280,8 +327,8 @@ func isAllDigits(s string) bool {
 // classification observed prior to transliteration. This allows cross-script phonetic
 // matching even when a description mixes boilerplate in one script with a merchant name
 // in another (e.g. "Оплата AUCHAN MOSCOW" vs "Ашан"), while preserving digits consistently
-// and flagging any intra-token mixture of incompatible scripts (e.g. Latin+Cyrillic or Latin+Greek
-// homoglyphs) so they can never be auto-settled.
+// and flagging any intra-token mixture of incompatible scripts (e.g. Latin+Cyrillic, Latin+Greek,
+// Cherokee+Devanagari, Armenian+Hebrew, etc.) so they can never be auto-settled.
 type significantTokenInfo struct {
 	norm           string
 	hasCyr         bool
@@ -290,66 +337,93 @@ type significantTokenInfo struct {
 	isNumeric      bool
 }
 
-type unicodeScript uint8
+type namedScriptTable struct {
+	name  string
+	table *unicode.RangeTable
+}
 
-const (
-	scriptNone unicodeScript = iota
-	scriptLatin
-	scriptCyrillic
-	scriptGreek
-	scriptJapanese // Han + Hiragana + Katakana (compatible Japanese script family)
-	scriptHangul
-	scriptArabic
-	scriptHebrew
-	scriptArmenian
-	scriptGeorgian
-	scriptOtherLetter
-)
+// orderedUnicodeScripts holds all specific Unicode script RangeTables from Go's unicode.Scripts
+// (excluding Common and Inherited) in deterministic sorted order.
+var orderedUnicodeScripts []namedScriptTable
 
-// runeScript classifies a canonicalized Unicode letter into its script family.
-// Non-letter runes (digits, punctuation, symbols) return scriptNone.
-// Han, Hiragana, and Katakana map to scriptJapanese because legitimate Japanese merchant names
-// routinely combine Kanji and Kana within a single unspaced token (e.g. "東京カフェ").
-func runeScript(r rune) unicodeScript {
-	switch {
-	case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || unicode.Is(unicode.Latin, r):
-		return scriptLatin
-	case (r >= 0x0400 && r <= 0x04FF) || unicode.Is(unicode.Cyrillic, r):
-		return scriptCyrillic
-	case unicode.Is(unicode.Greek, r):
-		return scriptGreek
-	case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
-		return scriptJapanese
-	case unicode.Is(unicode.Hangul, r):
-		return scriptHangul
-	case unicode.Is(unicode.Arabic, r):
-		return scriptArabic
-	case unicode.Is(unicode.Hebrew, r):
-		return scriptHebrew
-	case unicode.Is(unicode.Armenian, r):
-		return scriptArmenian
-	case unicode.Is(unicode.Georgian, r):
-		return scriptGeorgian
-	case unicode.IsLetter(r):
-		return scriptOtherLetter
-	default:
-		return scriptNone
+func init() {
+	names := make([]string, 0, len(unicode.Scripts))
+	for name := range unicode.Scripts {
+		if name == "Common" || name == "Inherited" {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	orderedUnicodeScripts = make([]namedScriptTable, 0, len(names))
+	for _, name := range names {
+		orderedUnicodeScripts = append(orderedUnicodeScripts, namedScriptTable{
+			name:  name,
+			table: unicode.Scripts[name],
+		})
 	}
 }
 
-// hasMixedScriptsInToken reports whether a single raw canonicalized token mixes two or more
+// isJapaneseCompatibleMark reports whether r is a Japanese prolongation or iteration mark
+// (e.g. U+30FC 'ー', U+3005 '々') whose UAX #24 Script_Extensions belongs to the Japanese
+// Han/Hiragana/Katakana family even though its primary Script property is Common.
+func isJapaneseCompatibleMark(r rune) bool {
+	return r == 0x30FC || r == 0x3005 || (r >= 0x3031 && r <= 0x3035)
+}
+
+// runeScript returns the exact canonical Unicode script family name for a letter rune, or "" for
+// non-letter runes (digits, punctuation, symbols).
+//
+// Script classification and UAX #24 Script_Extensions note:
+//   - Han, Hiragana, Katakana, and Japanese prolongation/iteration marks ('ー', '々') map to
+//     "Japanese" because legitimate Japanese merchant names combine Kanji and Kana inside a
+//     single unspaced token (e.g. "東京カフェ", "スターバックス").
+//   - Every other Unicode letter is resolved to its exact primary Unicode script name from Go's
+//     unicode.Scripts table (e.g. "Cherokee", "Devanagari", "Armenian", "Hebrew", "Deseret", ...),
+//     removing any shared catch-all bucket so unrelated scripts are never conflated.
+//   - Limitation: Go's standard unicode.Scripts exposes the primary Script (sc) property rather
+//     than full UAX #24 Script_Extensions (scx). Conservatively, any letter whose primary script
+//     is Common/Inherited/unlisted (aside from explicit Japanese marks above) receives a unique
+//     code-point sentinel ("unknown:U+XXXX") rather than a shared bucket, failing closed.
+func runeScript(r rune) string {
+	switch {
+	case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+		return "Latin"
+	case r >= 0x0400 && r <= 0x04FF:
+		return "Cyrillic"
+	case !unicode.IsLetter(r):
+		return ""
+	case unicode.Is(unicode.Latin, r):
+		return "Latin"
+	case unicode.Is(unicode.Cyrillic, r):
+		return "Cyrillic"
+	case unicode.Is(unicode.Greek, r):
+		return "Greek"
+	case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || isJapaneseCompatibleMark(r):
+		return "Japanese"
+	}
+	for _, st := range orderedUnicodeScripts {
+		if unicode.Is(st.table, r) {
+			return st.name
+		}
+	}
+	return fmt.Sprintf("unknown:U+%04X", r)
+}
+
+// hasMixedScriptsInToken reports whether a single canonicalized token mixes two or more
 // distinct incompatible Unicode letter scripts (e.g., Latin+Cyrillic "Сafé"/"ОZОN",
-// Latin+Greek "Cαfe"/"Ηotel"/"Αlpha", Cyrillic+Greek, etc.). Digits do not count as a script,
+// Latin+Greek "Cαfe"/"Ηotel"/"Αlpha", Cyrillic+Greek "Кαфе", Cherokee+Devanagari "Ꭺक",
+// Armenian+Hebrew "Հא", Latin+Cherokee "CᎪfe", etc.). Digits do not count as a script,
 // and separate words using different scripts (e.g., "Оплата STARBUCKS", "Яндекс Go") are NOT
 // flagged because each individual token is single-script.
 func hasMixedScriptsInToken(rw string) bool {
-	var seen unicodeScript
+	seen := ""
 	for _, r := range rw {
 		sc := runeScript(r)
-		if sc == scriptNone {
+		if sc == "" {
 			continue
 		}
-		if seen == scriptNone {
+		if seen == "" {
 			seen = sc
 		} else if sc != seen {
 			return true
@@ -359,23 +433,23 @@ func hasMixedScriptsInToken(rw string) bool {
 }
 
 // extractTokenInfos is the single canonical tokenizer for merchant matching.
-// It canonicalizes Unicode (NFC composition + Latin/Greek accent folding),
-// splits on non-alphanumeric Unicode letter/digit boundaries, enforces minimum length on the
-// pre-transliteration raw token (preventing 1-character expansions like "X"->"ks" or "Я"->"ya"
-// from creating artificial multi-character collisions while preserving CJK ideographs),
-// transliterates and normalizes each token while preserving digits and leading zeros,
-// flags intra-token multi-script homoglyphs, and optionally filters stop/category words.
+// It splits raw NFC-composed text BEFORE any 1-to-many ligature, compatibility, or transliteration
+// expansion so single-character identifiers ("ß", "æ", "œ", "þ", "ĳ", "ﬁ", "ﬂ", "X", "Я", "Щ", etc.)
+// cannot bypass the 2-rune minimum (preserving CJK ideographs), then canonicalizes Unicode
+// (compatibility-folding Fullwidth Latin & Mathematical Alphanumerics while preserving Cyrillic NFC
+// and Greek script identity), flags intra-token multi-script homoglyphs using exact Unicode scripts,
+// transliterates while preserving digits/leading zeros, and optionally filters stop/category words.
 func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo {
-	canonical := CanonicalizeUnicodeForMatching(text)
-	rawWords := strings.FieldsFunc(canonical, func(r rune) bool {
-		return !isTokenRune(r)
-	})
+	preTokens := splitRawPreExpansionTokens(text)
 	seen := make(map[string]int)
 	var infos []significantTokenInfo
-	for _, rw := range rawWords {
-		// Enforce minimum token length BEFORE multi-character transliteration/expansion
-		// so single-character merchant identifiers ("X", "Я", "Щ", etc.) never expand into
-		// artificial 2+ character tokens ("ks", "ya", "shch"). Legitimate CJK ideographs are preserved.
+	for _, rawTok := range preTokens {
+		// Enforce minimum token length BEFORE ALL expansions (ligatures ß/æ/œ/þ/ĳ, NFKD ligatures
+		// ﬁ/ﬂ/ﬀ, Cyrillic transliteration Я/Щ/Ж, and x->ks). Legitimate CJK ideographs are preserved.
+		if utf8.RuneCountInString(rawTok) < 2 && !hasCJKOrIdeograph(rawTok) {
+			continue
+		}
+		rw := CanonicalizeUnicodeForMatching(rawTok)
 		if utf8.RuneCountInString(rw) < 2 && !hasCJKOrIdeograph(rw) {
 			continue
 		}
@@ -458,15 +532,16 @@ func CleanMerchantName(name *string) string {
 }
 
 // TokenizeMerchant splits text into meaningful Unicode-canonicalized lowercase tokens
-// (filtering tiny punctuation and single-character noise).
+// (enforcing minimum length prior to compatibility/ligature expansion).
 func TokenizeMerchant(text string) map[string]struct{} {
-	canonical := CanonicalizeUnicodeForMatching(text)
+	preTokens := splitRawPreExpansionTokens(text)
 	tokens := make(map[string]struct{})
-	f := strings.FieldsFunc(canonical, func(r rune) bool {
-		return !isTokenRune(r)
-	})
-	for _, tok := range f {
-		if utf8.RuneCountInString(tok) >= 2 || hasCJKOrIdeograph(tok) { // filter out single-rune noise
+	for _, rawTok := range preTokens {
+		if utf8.RuneCountInString(rawTok) < 2 && !hasCJKOrIdeograph(rawTok) {
+			continue
+		}
+		tok := CanonicalizeUnicodeForMatching(rawTok)
+		if utf8.RuneCountInString(tok) >= 2 || hasCJKOrIdeograph(tok) {
 			tokens[tok] = struct{}{}
 		}
 	}
@@ -1208,40 +1283,261 @@ func isHomogeneousMultiplicity(matches []fingerprintMatchRow) bool {
 	return true
 }
 
-// externalIDExistingTx holds the full four-dimensional identity of an existing bank_transaction
-// matched by provider external_id:
+const (
+	// Lifecycle clearing/cancellation time bounds relative to the pending authorization timestamp.
+	// Lower bound (-48h): accommodates timezone offsets between POS/acquirer and bank UTC/MSK
+	// timestamps (up to 26h UTC-12..UTC+14), date-only midnight truncation, and minor clock skew.
+	// Upper bound (+14d): covers standard card network authorization-to-clearing/release windows
+	// (retail 1-3d; hotels/airlines/cross-border up to 14d). Anything outside fails closed.
+	lifecycleMinDeltaFromAuth = -48 * time.Hour
+	lifecycleMaxDeltaFromAuth = 14 * 24 * time.Hour
+
+	// Settlement amount variance bounds using pure integer basis points (10000 bps = 100%).
+	// Micro-holds below 100 minor units (< 1.00 currency unit) require exact amount match
+	// so tiny authorizations cannot be silently inflated by percentage tolerances.
+	settlementMinVarianceBaseMinor    uint64 = 100
+	settlementSameCurrencyMaxBps      uint64 = 2000    // 20% max relative delta (tips, partial capture, clearing adj)
+	settlementSameCurrencyMaxAbsMinor uint64 = 500_000 // 5,000.00 currency units absolute ceiling on unreviewed delta
+	settlementFXOnlyMaxBps            uint64 = 1500    // 15% max FX rate move when original-currency amount is exact
+	settlementFXPlusTipOpMaxBps       uint64 = 2000    // 20% max original-currency delta on cross-currency settlement
+	settlementFXPlusTipOpMaxAbsMinor  uint64 = 250_000 // 2,500.00 original-currency absolute ceiling on combined FX+tip
+	settlementFXPlusTipAccMaxBps      uint64 = 2500    // 25% max combined account-currency delta (tip + FX)
+	settlementFXRoundingFloorMinor    uint64 = 2       // 2 minor units rounding floor for tiny FX conversions
+)
+
+var errAmbiguousExternalIDMatch = errors.New("multiple existing bank transactions matched external_id")
+
+// absUint64 returns |v| as uint64 without signed overflow even for math.MinInt64.
+func absUint64(v int64) uint64 {
+	if v < 0 {
+		return uint64(-(v + 1)) + 1
+	}
+	return uint64(v)
+}
+
+// absDiffUint64 returns |a - b| without underflow or overflow.
+func absDiffUint64(a, b uint64) uint64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
+// withinBasisPoints128 evaluates diff/base <= maxBps/10000 using exact 128-bit integer arithmetic
+// (diff * 10000 <= base * maxBps) with zero floating-point arithmetic and zero overflow risk.
+func withinBasisPoints128(diff, base, maxBps uint64) bool {
+	if diff == 0 {
+		return true
+	}
+	if base == 0 {
+		return false
+	}
+	lHi, lLo := bits.Mul64(diff, 10000)
+	rHi, rLo := bits.Mul64(base, maxBps)
+	if lHi != rHi {
+		return lHi < rHi
+	}
+	return lLo <= rLo
+}
+
+// isSaneLifecycleTimestamp rejects zero/missing and obviously malformed timestamps.
+func isSaneLifecycleTimestamp(t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	y := t.UTC().Year()
+	return y >= 1970 && y <= 2100
+}
+
+// isWithinLifecycleTimeWindow verifies that both authorization and clearing/cancellation timestamps
+// are present, well-formed, internally consistent, and within the bounded interval [-48h, +14d]
+// relative to the existing pending authorization timestamp. Missing timestamps never bypass bounds.
+func isWithinLifecycleTimeWindow(authTime, incomingTxTime time.Time, incomingSettledTime *time.Time, isSettlement bool) bool {
+	if !isSaneLifecycleTimestamp(authTime) || !isSaneLifecycleTimestamp(incomingTxTime) {
+		return false
+	}
+	authUTC := authTime.UTC()
+	txUTC := incomingTxTime.UTC()
+
+	deltaTx := txUTC.Sub(authUTC)
+	if deltaTx < lifecycleMinDeltaFromAuth || deltaTx > lifecycleMaxDeltaFromAuth {
+		return false
+	}
+
+	if incomingSettledTime != nil {
+		if !isSaneLifecycleTimestamp(*incomingSettledTime) {
+			return false
+		}
+		settledUTC := incomingSettledTime.UTC()
+		// Settled timestamp cannot precede its own operation timestamp by more than the timezone skew bound.
+		if settledUTC.Sub(txUTC) < lifecycleMinDeltaFromAuth {
+			return false
+		}
+		if isSettlement {
+			deltaSettle := settledUTC.Sub(authUTC)
+			if deltaSettle < lifecycleMinDeltaFromAuth || deltaSettle > lifecycleMaxDeltaFromAuth {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isSettlementAmountWithinBounds implements the integer-only, overflow-safe settlement amount
+// variance policy distinguishing justified clearing adjustments (tips, partial capture, FX clearing)
+// from provider external_id reuse or unrelated operations.
+func isSettlementAmountWithinBounds(
+	exAccountAmount, stAccountAmount int64, exAccountCur, stAccountCur string,
+	exOpAmount, stOpAmount int64, exOpCur, stOpCur string,
+) bool {
+	exAccC := strings.TrimSpace(exAccountCur)
+	stAccC := strings.TrimSpace(stAccountCur)
+	exOpC := strings.TrimSpace(exOpCur)
+	stOpC := strings.TrimSpace(stOpCur)
+	if exAccC == "" || stAccC == "" || !strings.EqualFold(exAccC, stAccC) {
+		return false
+	}
+	if exOpC == "" || stOpC == "" || !strings.EqualFold(exOpC, stOpC) {
+		return false
+	}
+	// Direction (sign) preservation on both account and operation amounts; zero only matches zero.
+	if (exAccountAmount < 0 && stAccountAmount > 0) || (exAccountAmount > 0 && stAccountAmount < 0) {
+		return false
+	}
+	if (exOpAmount < 0 && stOpAmount > 0) || (exOpAmount > 0 && stOpAmount < 0) {
+		return false
+	}
+	if (exAccountAmount == 0) != (stAccountAmount == 0) || (exOpAmount == 0) != (stOpAmount == 0) {
+		return false
+	}
+	// Exact settlement is always valid regardless of magnitude.
+	if exAccountAmount == stAccountAmount && exOpAmount == stOpAmount {
+		return true
+	}
+
+	baseAcc := absUint64(exAccountAmount)
+	diffAcc := absDiffUint64(baseAcc, absUint64(stAccountAmount))
+	baseOp := absUint64(exOpAmount)
+	diffOp := absDiffUint64(baseOp, absUint64(stOpAmount))
+
+	// Cross-currency FX settlement (original operation currency != account billing currency)
+	if !strings.EqualFold(exOpC, exAccC) {
+		if exOpAmount == stOpAmount {
+			// Original merchant amount is exact; only account billing amount changed due to FX clearing.
+			if baseAcc < settlementMinVarianceBaseMinor {
+				return diffAcc <= settlementFXRoundingFloorMinor && diffAcc <= baseAcc
+			}
+			return withinBasisPoints128(diffAcc, baseAcc, settlementFXOnlyMaxBps) || diffAcc <= settlementFXRoundingFloorMinor
+		}
+		// Both original currency amount (tip/partial capture) and FX account amount changed.
+		if baseOp < settlementMinVarianceBaseMinor || baseAcc < settlementMinVarianceBaseMinor {
+			return false
+		}
+		if diffOp > settlementFXPlusTipOpMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementFXPlusTipOpMaxBps) {
+			return false
+		}
+		return withinBasisPoints128(diffAcc, baseAcc, settlementFXPlusTipAccMaxBps)
+	}
+
+	// Same-currency settlement: micro-holds (< 1.00 unit) require exact amount match.
+	if baseAcc < settlementMinVarianceBaseMinor || baseOp < settlementMinVarianceBaseMinor {
+		return false
+	}
+	if diffAcc > settlementSameCurrencyMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementSameCurrencyMaxBps) {
+		return false
+	}
+	if diffOp > settlementSameCurrencyMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementSameCurrencyMaxBps) {
+		return false
+	}
+	return true
+}
+
+// evaluateCardMaskCompatibility evaluates card identity across incoming staged and existing rows.
+//   - Malformed non-empty masks fail closed (compatible=false, ambiguous=true).
+//   - Contradictory masks fail closed (compatible=false, ambiguous=false).
+//   - One-sided mask fails closed when requireBothIfOnePresent is true (never invents compatibility).
+//   - Absent masks on both sides are neutral (compatible=true, ambiguous=false) and never act as positive evidence.
+func evaluateCardMaskCompatibility(stMask, exMask *string, requireBothIfOnePresent bool) (compatible bool, ambiguous bool) {
+	stRaw := ""
+	if stMask != nil {
+		stRaw = strings.TrimSpace(*stMask)
+	}
+	exRaw := ""
+	if exMask != nil {
+		exRaw = strings.TrimSpace(*exMask)
+	}
+	stHas := stRaw != ""
+	exHas := exRaw != ""
+	if !stHas && !exHas {
+		return true, false
+	}
+	var st4, ex4 string
+	if stHas {
+		st4 = normalizeCardMaskLast4(&stRaw)
+		if len(st4) != 4 {
+			return false, true
+		}
+	}
+	if exHas {
+		ex4 = normalizeCardMaskLast4(&exRaw)
+		if len(ex4) != 4 {
+			return false, true
+		}
+	}
+	if stHas && exHas {
+		if st4 != ex4 {
+			return false, false
+		}
+		return true, false
+	}
+	if requireBothIfOnePresent {
+		return false, true
+	}
+	return true, false
+}
+
+// externalIDExistingTx holds the complete multi-dimensional identity of an existing bank_transaction
+// used for Priority 1 external_id matching and promotion-time lifecycle revalidation:
 //   - Provider identity:  external_id
 //   - Financial identity: account_amount_minor, account_currency, amount_minor, currency
-//   - Content identity:   fingerprint_hash (plus verified lifecycle-appropriate fingerprint aliases)
+//   - Content identity:   fingerprint_hash (plus verified aliases), merchant_name, raw_description
+//   - Instrument & time:  effective card_mask, transaction_time
 //   - Lifecycle identity: booking_status
 //
-// Provider identity alone MUST NEVER silently erase a financially distinct or conflicting operation.
+// Provider identity alone MUST NEVER silently settle, cancel, or erase a distinct operation.
 type externalIDExistingTx struct {
 	id                 uuid.UUID
+	externalID         *string
 	bookingStatus      string
 	accountAmountMinor int64
 	accountCurrency    string
 	amountMinor        int64
 	currency           string
 	fingerprintHash    string
+	transactionTime    time.Time
+	merchantName       *string
+	rawDescription     string
+	cardMask           *string
 	hasVerifiedAlias   bool
 	hasSettledAlias    bool
 }
 
-// lookupExternalIDExistingTx retrieves the complete financial, content, and lifecycle identity
-// for an existing bank_transaction matching (familyID, accountID, extID).
+// lookupExternalIDExistingTx retrieves the complete financial, content, merchant, card, time, and
+// lifecycle identity for an existing bank_transaction matching (familyID, accountID, extID).
+// Fetches LIMIT 2 and fails closed with errAmbiguousExternalIDMatch if more than one row matches.
 func lookupExternalIDExistingTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	familyID, accountID uuid.UUID,
 	extID, incomingFp, incomingStatus string,
 ) (*externalIDExistingTx, error) {
-	var ex externalIDExistingTx
-	err := tx.QueryRow(ctx, `
-		SELECT bt.id, bt.booking_status,
+	rows, err := tx.Query(ctx, `
+		SELECT bt.id, bt.external_id, bt.booking_status,
 		       bt.account_amount_minor, bt.account_currency,
 		       bt.amount_minor, bt.currency,
 		       bt.fingerprint_hash,
+		       bt.transaction_time, bt.merchant_name, bt.raw_description,
+		       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask,
 		       EXISTS (
 		           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
 		           WHERE fa.family_id = bt.family_id
@@ -1261,18 +1557,153 @@ func lookupExternalIDExistingTx(
 		             AND fa_s.alias_type = 'settled_posted'
 		       ) AS has_settled_alias
 		FROM public.bank_transactions bt
+		LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
 		WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.external_id = $3
-		LIMIT 1
-	`, familyID, accountID, extID, incomingFp, incomingStatus).Scan(
-		&ex.id, &ex.bookingStatus,
+		LIMIT 2
+	`, familyID, accountID, extID, incomingFp, incomingStatus)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var matched []externalIDExistingTx
+	for rows.Next() {
+		var ex externalIDExistingTx
+		if err := rows.Scan(
+			&ex.id, &ex.externalID, &ex.bookingStatus,
+			&ex.accountAmountMinor, &ex.accountCurrency,
+			&ex.amountMinor, &ex.currency,
+			&ex.fingerprintHash,
+			&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.cardMask,
+			&ex.hasVerifiedAlias, &ex.hasSettledAlias,
+		); err != nil {
+			return nil, err
+		}
+		matched = append(matched, ex)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, pgx.ErrNoRows
+	}
+	if len(matched) > 1 {
+		return nil, errAmbiguousExternalIDMatch
+	}
+	return &matched[0], nil
+}
+
+// lookupExistingTxByID retrieves live identity fields for a target bank_transaction inside
+// PromoteBatch (under accounts FOR UPDATE) to independently revalidate lifecycle identity
+// immediately before settlement or cancellation.
+func lookupExistingTxByID(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID, txID uuid.UUID,
+) (*externalIDExistingTx, error) {
+	var ex externalIDExistingTx
+	err := tx.QueryRow(ctx, `
+		SELECT bt.id, bt.external_id, bt.booking_status,
+		       bt.account_amount_minor, bt.account_currency,
+		       bt.amount_minor, bt.currency,
+		       bt.fingerprint_hash,
+		       bt.transaction_time, bt.merchant_name, bt.raw_description,
+		       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask
+		FROM public.bank_transactions bt
+		LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
+		WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.id = $3
+	`, familyID, accountID, txID).Scan(
+		&ex.id, &ex.externalID, &ex.bookingStatus,
 		&ex.accountAmountMinor, &ex.accountCurrency,
 		&ex.amountMinor, &ex.currency,
-		&ex.fingerprintHash, &ex.hasVerifiedAlias, &ex.hasSettledAlias,
+		&ex.fingerprintHash,
+		&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.cardMask,
 	)
 	if err != nil {
 		return nil, err
 	}
 	return &ex, nil
+}
+
+// evaluatePendingToPostedIdentity enforces the explicit pending -> posted settlement identity policy.
+// Requires valid pending status, non-conflicting external_id, compatible currencies/sign with
+// bounded integer-only settlement variance, bounded clearing time window [-48h, +14d], compatible
+// card identity, and non-contradictory auto-settle-eligible merchant evidence (probable matches
+// require exact amount).
+func evaluatePendingToPostedIdentity(ex *externalIDExistingTx, st *StagedBankTransaction, strictOneSidedCard bool) (bool, string) {
+	if ex == nil || st == nil {
+		return false, "missing_transaction_context"
+	}
+	if ex.bookingStatus != "pending" {
+		return false, "target_not_pending"
+	}
+	if externalIDsConflict(st.SourceExternalID, ex.externalID) {
+		return false, "conflicting_external_id"
+	}
+	if !isSettlementAmountWithinBounds(
+		ex.accountAmountMinor, st.AccountAmountMinor, ex.accountCurrency, st.AccountCurrency,
+		ex.amountMinor, st.AmountMinor, ex.currency, st.Currency,
+	) {
+		return false, "amount_currency_or_sign_out_of_bounds"
+	}
+	if !isWithinLifecycleTimeWindow(ex.transactionTime, st.TransactionTime, st.SettledTime, true) {
+		return false, "timestamp_missing_malformed_or_out_of_window"
+	}
+	cardOK, cardAmbig := evaluateCardMaskCompatibility(st.CardMask, ex.cardMask, strictOneSidedCard)
+	if !cardOK || cardAmbig {
+		return false, "card_mask_mismatch_or_one_sided"
+	}
+	ev := EvaluateMerchantMatch(st.MerchantName, st.RawDescription, ex.merchantName, ex.rawDescription)
+	if !ev.AutoSettleEligible {
+		return false, "merchant_not_auto_settle_eligible"
+	}
+	switch ev.Classification {
+	case MerchantExactMatch, MerchantNormalizedMatch:
+		return true, ""
+	case MerchantProbableMatch:
+		// A probable merchant match is accepted only with exact amount identity on both sides.
+		if ex.accountAmountMinor == st.AccountAmountMinor && ex.amountMinor == st.AmountMinor {
+			return true, ""
+		}
+		return false, "probable_merchant_requires_exact_amount"
+	default:
+		return false, "merchant_contradictory_or_ambiguous"
+	}
+}
+
+// evaluatePendingToCancelledIdentity enforces the explicit pending -> cancelled identity policy.
+// Cancellation is NOT settlement and does NOT inherit settlement amount variance rules: exact
+// account and original operation amounts and currencies are required alongside bounded timing,
+// compatible card identity, and verified non-contradictory merchant evidence.
+func evaluatePendingToCancelledIdentity(ex *externalIDExistingTx, st *StagedBankTransaction, allowAlreadyCancelled bool, strictOneSidedCard bool) (bool, string) {
+	if ex == nil || st == nil {
+		return false, "missing_transaction_context"
+	}
+	if ex.bookingStatus != "pending" && !(allowAlreadyCancelled && ex.bookingStatus == "cancelled") {
+		return false, "target_invalid_lifecycle_status"
+	}
+	if externalIDsConflict(st.SourceExternalID, ex.externalID) {
+		return false, "conflicting_external_id"
+	}
+	if strings.TrimSpace(ex.accountCurrency) == "" || strings.TrimSpace(st.AccountCurrency) == "" ||
+		strings.TrimSpace(ex.currency) == "" || strings.TrimSpace(st.Currency) == "" {
+		return false, "missing_currency"
+	}
+	if !ex.sameFinancialIdentity(st.AccountAmountMinor, st.AccountCurrency, st.AmountMinor, st.Currency) {
+		return false, "cancellation_requires_exact_financial_identity"
+	}
+	if !isWithinLifecycleTimeWindow(ex.transactionTime, st.TransactionTime, st.SettledTime, false) {
+		return false, "timestamp_missing_malformed_or_out_of_window"
+	}
+	cardOK, cardAmbig := evaluateCardMaskCompatibility(st.CardMask, ex.cardMask, strictOneSidedCard)
+	if !cardOK || cardAmbig {
+		return false, "card_mask_mismatch_or_one_sided"
+	}
+	ev := EvaluateMerchantMatch(st.MerchantName, st.RawDescription, ex.merchantName, ex.rawDescription)
+	if !ev.AutoSettleEligible || ev.Classification < MerchantProbableMatch {
+		return false, "merchant_contradictory_ambiguous_or_insufficient"
+	}
+	return true, ""
 }
 
 // sameFinancialIdentity reports whether existing and incoming carry identical account & operation
@@ -1409,6 +1840,14 @@ func MatchStagedRows(
 		if r.SourceExternalID != nil && strings.TrimSpace(*r.SourceExternalID) != "" {
 			extID := strings.TrimSpace(*r.SourceExternalID)
 			ex, err := lookupExternalIDExistingTx(ctx, tx, familyID, accountID, extID, fp, st.BookingStatus)
+			if errors.Is(err, errAmbiguousExternalIDMatch) {
+				seenBatchExternalIDs[extID] = true
+				st.DuplicateStatus = DuplicateStatusPotential
+				st.ResolutionAction = ResolutionActionPending
+				st.MatchedExistingTxID = nil
+				staged[i] = st
+				continue
+			}
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, fmt.Errorf("failed to query external_id match for row %d: %w", r.RowIndex, err)
 			}
@@ -1470,9 +1909,11 @@ func MatchStagedRows(
 					}
 				case "pending":
 					if st.BookingStatus == "posted" {
-						// Never permit two incoming rows in the same batch to claim the same pending settlement target,
-						// and reject currency/sign mismatches into manual review.
-						if claimedExistingIDs[existingID] || !ex.sameCurrenciesAndSign(st.AccountAmountMinor, st.AccountCurrency, st.Currency) {
+						// Enforce full pending -> posted settlement identity policy (merchant, card,
+						// bounded time window, bounded integer amount variance, currencies/sign,
+						// and single-claim exclusivity within the batch).
+						ok, _ := evaluatePendingToPostedIdentity(ex, &st, true)
+						if claimedExistingIDs[existingID] || !ok {
 							st.DuplicateStatus = DuplicateStatusPotential
 							st.ResolutionAction = ResolutionActionPending
 							st.MatchedExistingTxID = nil
@@ -1486,7 +1927,11 @@ func MatchStagedRows(
 						staged[i] = st
 						continue
 					} else if st.BookingStatus == "cancelled" {
-						if claimedExistingIDs[existingID] || !ex.sameCurrenciesAndSign(st.AccountAmountMinor, st.AccountCurrency, st.Currency) {
+						// Enforce separate stricter pending -> cancelled identity policy (exact financial
+						// identity, merchant verification, card compatibility, bounded time window, and
+						// single-claim exclusivity within the batch).
+						ok, _ := evaluatePendingToCancelledIdentity(ex, &st, false, true)
+						if claimedExistingIDs[existingID] || !ok {
 							st.DuplicateStatus = DuplicateStatusPotential
 							st.ResolutionAction = ResolutionActionPending
 							st.MatchedExistingTxID = nil
@@ -1555,12 +2000,20 @@ func MatchStagedRows(
 
 		// 2. Cancellation Lifecycle Handling for Cancelled Rows
 		if st.BookingStatus == "cancelled" {
+			if !isSaneLifecycleTimestamp(st.TransactionTime) || (st.SettledTime != nil && !isSaneLifecycleTimestamp(*st.SettledTime)) {
+				st.DuplicateStatus = DuplicateStatusPotential
+				st.ResolutionAction = ResolutionActionPending
+				st.MatchedExistingTxID = nil
+				staged[i] = st
+				continue
+			}
+
 			// Search for active pending hold to release
 			cRows, err := tx.Query(ctx, `
-				SELECT bt.id, bt.transaction_time, bt.account_amount_minor, bt.currency, bt.raw_description, bt.merchant_name, bt.mcc,
+				SELECT bt.id, bt.transaction_time, bt.account_amount_minor, bt.amount_minor, bt.currency, bt.raw_description, bt.merchant_name, bt.mcc,
 				       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask
 				FROM public.bank_transactions bt
-				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.id = bt.card_id
+				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
 				WHERE bt.family_id = $1
 				  AND bt.account_id = $2
 				  AND bt.booking_status = 'pending'
@@ -1572,22 +2025,25 @@ func MatchStagedRows(
 				return nil, fmt.Errorf("failed to query pending cancellation candidates for row %d: %w", r.RowIndex, err)
 			}
 
-			stCard4 := normalizeCardMaskLast4(st.CardMask)
 			var cancelCandidates []PendingMatchCandidate
 			for cRows.Next() {
 				var cid uuid.UUID
 				var cTime time.Time
 				var cAmount int64
+				var cOpAmount int64
 				var cCurrency string
 				var cRawDesc string
 				var cMerchant *string
 				var cMCC *int
 				var cCardMask *string
-				if err := cRows.Scan(&cid, &cTime, &cAmount, &cCurrency, &cRawDesc, &cMerchant, &cMCC, &cCardMask); err != nil {
+				if err := cRows.Scan(&cid, &cTime, &cAmount, &cOpAmount, &cCurrency, &cRawDesc, &cMerchant, &cMCC, &cCardMask); err != nil {
 					cRows.Close()
 					return nil, fmt.Errorf("failed to scan pending cancellation candidate for row %d: %w", r.RowIndex, err)
 				}
 				if claimedExistingIDs[cid] {
+					continue
+				}
+				if !isWithinLifecycleTimeWindow(cTime, st.TransactionTime, st.SettledTime, false) {
 					continue
 				}
 				// Direction check
@@ -1598,25 +2054,25 @@ func MatchStagedRows(
 				if st.Currency != "" && cCurrency != "" && strings.ToUpper(st.Currency) != strings.ToUpper(cCurrency) {
 					continue
 				}
-				// Card mask check: different card masks never match; missing card mask on one side
+				// Card mask check: contradictory masks never match; missing card mask on one side
 				// of a multi-card account forces manual review instead of unrestricted wildcarding.
-				candCard4 := normalizeCardMaskLast4(cCardMask)
-				if stCard4 != "" && candCard4 != "" && stCard4 != candCard4 {
+				cardOK, cardAmbiguous := evaluateCardMaskCompatibility(st.CardMask, cCardMask, multiCardAccount)
+				if !cardOK && !cardAmbiguous {
 					continue
 				}
-				cardAmbiguous := multiCardAccount && ((stCard4 == "") != (candCard4 == ""))
 
 				ev := EvaluateMerchantMatch(st.MerchantName, st.RawDescription, cMerchant, cRawDesc)
 				if ev.Classification == MerchantContradictory {
 					continue
 				}
+				exactAmount := (cAmount == st.AccountAmountMinor && cOpAmount == st.AmountMinor)
 				cancelCandidates = append(cancelCandidates, PendingMatchCandidate{
 					ID:                   cid,
 					AmountMinor:          cAmount,
-					IsExactAmount:        (cAmount == st.AccountAmountMinor),
+					IsExactAmount:        exactAmount,
 					Confidence:           ev.Classification,
 					CardAmbiguous:        cardAmbiguous,
-					AutoSettleIneligible: !ev.AutoSettleEligible,
+					AutoSettleIneligible: !ev.AutoSettleEligible || !exactAmount,
 				})
 			}
 			if err := cRows.Err(); err != nil {
@@ -1728,16 +2184,24 @@ func MatchStagedRows(
 		// 4. Priority 3: Pending Authorization Settlement Matching
 		// If staged row is 'posted', look for an active 'pending' hold on this account
 		if st.BookingStatus == "posted" {
+			if !isSaneLifecycleTimestamp(st.TransactionTime) || (st.SettledTime != nil && !isSaneLifecycleTimestamp(*st.SettledTime)) {
+				st.DuplicateStatus = DuplicateStatusPotential
+				st.ResolutionAction = ResolutionActionPending
+				st.MatchedExistingTxID = nil
+				staged[i] = st
+				continue
+			}
+
 			clearingTime := st.TransactionTime.UTC()
 			if st.SettledTime != nil && !st.SettledTime.IsZero() {
 				clearingTime = st.SettledTime.UTC()
 			}
 
 			pRows, err := tx.Query(ctx, `
-				SELECT bt.id, bt.transaction_time, bt.account_amount_minor, bt.currency, bt.raw_description, bt.merchant_name, bt.mcc, bt.external_id,
+				SELECT bt.id, bt.transaction_time, bt.account_amount_minor, bt.amount_minor, bt.currency, bt.raw_description, bt.merchant_name, bt.mcc, bt.external_id,
 				       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask
 				FROM public.bank_transactions bt
-				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.id = bt.card_id
+				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
 				WHERE bt.family_id = $1
 				  AND bt.account_id = $2
 				  AND bt.booking_status = 'pending'
@@ -1749,23 +2213,26 @@ func MatchStagedRows(
 				return nil, fmt.Errorf("failed to query pending settlement candidates for row %d: %w", r.RowIndex, err)
 			}
 
-			stCard4 := normalizeCardMaskLast4(st.CardMask)
 			var candidates []PendingMatchCandidate
 			for pRows.Next() {
 				var cid uuid.UUID
 				var cTime time.Time
 				var cAmount int64
+				var cOpAmount int64
 				var cCurrency string
 				var cRawDesc string
 				var cMerchant *string
 				var cMCC *int
 				var cExtID *string
 				var cCardMask *string
-				if err := pRows.Scan(&cid, &cTime, &cAmount, &cCurrency, &cRawDesc, &cMerchant, &cMCC, &cExtID, &cCardMask); err != nil {
+				if err := pRows.Scan(&cid, &cTime, &cAmount, &cOpAmount, &cCurrency, &cRawDesc, &cMerchant, &cMCC, &cExtID, &cCardMask); err != nil {
 					pRows.Close()
 					return nil, fmt.Errorf("failed to scan pending settlement candidate for row %d: %w", r.RowIndex, err)
 				}
 				if claimedExistingIDs[cid] {
+					continue
+				}
+				if !isWithinLifecycleTimeWindow(cTime, st.TransactionTime, st.SettledTime, true) {
 					continue
 				}
 				// Conflicting non-empty external_id cannot settle an unrelated pending authorization
@@ -1780,26 +2247,29 @@ func MatchStagedRows(
 				if st.Currency != "" && cCurrency != "" && strings.ToUpper(st.Currency) != strings.ToUpper(cCurrency) {
 					continue
 				}
-				// Card mask check: different card masks never auto-settle; missing card mask on one side
+				// Card mask check: contradictory masks never auto-settle; missing card mask on one side
 				// of a multi-card account forces manual review instead of unrestricted wildcarding.
-				candCard4 := normalizeCardMaskLast4(cCardMask)
-				if stCard4 != "" && candCard4 != "" && stCard4 != candCard4 {
+				cardOK, cardAmbiguous := evaluateCardMaskCompatibility(st.CardMask, cCardMask, multiCardAccount)
+				if !cardOK && !cardAmbiguous {
 					continue
 				}
-				cardAmbiguous := multiCardAccount && ((stCard4 == "") != (candCard4 == ""))
 
 				// Conservative merchant identity & eligibility evaluation
 				ev := EvaluateMerchantMatch(st.MerchantName, st.RawDescription, cMerchant, cRawDesc)
 				if ev.Classification == MerchantContradictory {
 					continue
 				}
+				amountInBounds := isSettlementAmountWithinBounds(
+					cAmount, st.AccountAmountMinor, st.AccountCurrency, st.AccountCurrency,
+					cOpAmount, st.AmountMinor, cCurrency, st.Currency,
+				)
 				candidates = append(candidates, PendingMatchCandidate{
 					ID:                   cid,
 					AmountMinor:          cAmount,
-					IsExactAmount:        (cAmount == st.AccountAmountMinor),
+					IsExactAmount:        (cAmount == st.AccountAmountMinor && cOpAmount == st.AmountMinor),
 					Confidence:           ev.Classification,
 					CardAmbiguous:        cardAmbiguous,
-					AutoSettleIneligible: !ev.AutoSettleEligible,
+					AutoSettleIneligible: !ev.AutoSettleEligible || !amountInBounds,
 				})
 			}
 			if err := pRows.Err(); err != nil {
