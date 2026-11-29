@@ -294,47 +294,36 @@ This backlog defines the sequential, test-driven implementation plan for **Famil
 ## Stage 3: Categorization Engine & Conservative Transfer Matcher
 
 > **Objective:** Deliver automated classification rules and pairing of internal account movements and credit card repayments with zero false positives.
+> **Schema Migration:** [`migrations/000026_stage3_categorization_and_transfer_matching.up.sql`](file:///Volumes/work/work/go/family-finance/migrations/000026_stage3_categorization_and_transfer_matching.up.sql) / [`.down.sql`](file:///Volumes/work/work/go/family-finance/migrations/000026_stage3_categorization_and_transfer_matching.down.sql) (version `26`, `dirty = false`; zero `SECURITY DEFINER`, zero `BYPASSRLS`, zero RLS policy drift).
 
-### Task 3.1: Deterministic Categorization Rule Engine
+### Task 3.1: Deterministic Categorization Rule Engine [IMPLEMENTED & VERIFIED]
 - **Scope:** Evaluate incoming accounting entries against the ordered rule hierarchy:
-  1. User-specific merchant rule
-  2. Saved counterparty rule
-  3. MCC code match
-  4. Name regex/keyword match
-  5. Fallback: "Uncategorized"
-- **Files:** `internal/categorizer/engine.go`, `internal/categorizer/rules.go`.
-- **Unit Tests:**
-  - Priority ordering test: ensure higher priority user rule overrides MCC code.
-  - Pattern matching for Russian merchant descriptions (e.g., `*YANDEX.LAVKA*` -> "Groceries").
-  - Re-running rules updates `accounting_entries` without mutating `bank_transactions`.
-- **Acceptance Criteria:** Categorization of 1,000 transactions executes in under 10ms.
+  0. Manual category protection (`category_source = 'manual'` is never overwritten automatically; enforced in Go, SQL `WHERE`, and PostgreSQL `BEFORE UPDATE` trigger `trg_accounting_entries_category_guard` for `family_worker`).
+  1. User-specific rules (`scope = 'user'`).
+  2. Family merchant/counterparty rules (`merchant_name_exact`, `merchant_name_contains`).
+  3. Family MCC code rules & conservative ISO 18245 MCC defaults (strict provenance check: trusted `bank_api` / `statement_file` only; missing/invalid/untrusted MCC safely ignored).
+  4. Family `description_regex` / `amount_range` rules & conservative Russian/English merchant keyword rules (debit purchases only).
+  5. Fallback: Uncategorized (`category_id = NULL`, `category_source = 'fallback'`).
+- **Files:** [`internal/categorizer/models.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/models.go), [`internal/categorizer/rules.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/rules.go), [`internal/categorizer/engine.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/engine.go), [`internal/categorizer/service.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/service.go), [`internal/categorizer/engine_test.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/engine_test.go), [`internal/categorizer/service_integration_test.go`](file:///Volumes/work/work/go/family-finance/internal/categorizer/service_integration_test.go), [`docs/categorization.md`](file:///Volumes/work/work/go/family-finance/docs/categorization.md).
+- **Verification Status:** **PASSED** (unit, adversarial, PostgreSQL 16 integration, RLS isolation, concurrent `-race`; 1,000 transactions categorized in `1.72ms` < `10ms` SLA).
+- **Deferred to Stage 4:** REST HTTP endpoints (`/rules`, `/categories`) and automatic background worker job hookup.
 
-### Task 3.2: Conservative Multi-Tier Transfer Matcher Engine
-- **Scope:** Implement pairing algorithm between reciprocal outflows and inflows:
-  - **Tier 1:** Same amount, opposite signs, $\Delta t \le 30\text{ min}$, internal accounts, **MANDATORY reciprocal semantic transfer evidence** $\rightarrow$ Auto-confirm (`transfer_match_id` linked non-destructively).
-  - **Tier 2:** Fee variance, inter-bank delay, or unverified evidence $\rightarrow$ Suggest for 1-click review.
-  - **Tier 3:** Manual user pairing modal (and cross-currency transfers).
-  - **Non-Destructive Linkage:** Preserves original categories and classifications when matched and unlinked.
-  - **Symmetric Rejection:** Prevent rematching rejected pairs in either direction via `uq_transfer_rejections_symmetric` index and candidate filtering. Store rejection `reason` (max 500 chars).
-  - **Atomic 5-Step Rejection Flow:** Execute match lock, rejection recording, non-destructive entry unlinking, match status/`updated_at` update, and audit logging in a single transaction.
-  - **Endpoint Immutability:** Enforce `trg_immutability_transfer_endpoints` so source/destination transactions cannot be altered once created.
-- **Files:** `internal/transfermatch/matcher.go`, `internal/transfermatch/rules.go`.
-- **Unit Tests (Transfer Matcher Test Suite):**
-  - Verify all test cases from [docs/transfer_matcher.md#6-comprehensive-transfer-matcher-test-matrix](file:///Volumes/work/work/go/family-finance/docs/transfer_matcher.md#6-comprehensive-transfer-matcher-test-matrix) (TC-TR-01 through TC-TR-10).
-  - MCC alone does NOT trigger auto-confirmation.
-  - Rejecting a match unlinks `transfer_match_id`, immediately restoring original expense/income classification without data loss.
-  - Rejecting A $\rightarrow$ B prevents the engine from proposing B $\rightarrow$ A (TC-TR-08).
-  - Attempting to link an accounting entry to a transfer match with mismatching bank transactions fails validation (TC-TR-09).
-  - Attempting to mutate source or destination endpoints on an existing transfer match fails with an exception (TC-TR-10).
-- **Acceptance Criteria:** Zero false-positive auto-matches on non-transfer operations.
+### Task 3.2: Conservative Multi-Tier Transfer Matcher Engine [IMPLEMENTED & VERIFIED]
+- **Scope:** Implement conservative pairing algorithm between reciprocal outflows and inflows:
+  - **Tier 1:** Exact amount, opposite signs, same currency, $\Delta t \le 30\text{ min}$, distinct family accounts, **MANDATORY reciprocal semantic transfer evidence** (SBP reciprocal, credit card repayment, or intra-bank own-account transfer), zero competing ambiguous candidates $\rightarrow$ Auto-confirm (`auto_confirmed`, `transfer_match_id` linked non-destructively).
+  - **Tier 2:** Inter-bank delay up to 72h (2A), currency-aware integer fee variance (2B), unverified transfer evidence (2C), or ambiguous multi-candidate downgrade $\rightarrow$ Suggest (`suggested`) for 1-click review without altering real expenses until confirmed.
+  - **Tier 3:** Manual user pairing (`ManualLink`, including cross-currency transfers with explicit user confirmation).
+  - **Non-Destructive Linkage:** Preserves original `category_id`, `user_comment`, and `classification` when matched and unlinked.
+  - **Symmetric Rejection & Atomic 5-Step Rejection Flow:** `RejectMatch` locks accounts & match, records symmetric rejection in `transfer_rejections`, unlinks `accounting_entries.transfer_match_id`, sets `status = 'rejected'`, and writes `audit_logs`.
+  - **DB Integrity Guards:** `trg_immutability_transfer_endpoints`, `trg_accounting_entry_transfer_match_deferred`, and Migration `000026` `trg_transfer_matches_integrity_guard` (cross-endpoint 1:N exclusivity, terminal rejected protection, confirmed-match worker guard) + JSONB `match_explanation`.
+- **Files:** [`internal/transfermatch/models.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/models.go), [`internal/transfermatch/rules.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/rules.go), [`internal/transfermatch/matcher.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/matcher.go), [`internal/transfermatch/rules_test.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/rules_test.go), [`internal/transfermatch/matcher_integration_test.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/matcher_integration_test.go).
+- **Verification Status:** **PASSED** (TC-TR-01 through TC-TR-10, cross-family RLS isolation, rollback atomicity, duplicate/reversal/refund defense, and cross-package concurrent `-race` with zero deadlocks).
+- **Deferred to Stage 4:** REST HTTP endpoints (`/transfers/suggested`, `/transfers/{match_id}/confirm`, `/transfers/{match_id}/reject`, `/transfers/manual-link`) and automatic post-sync worker scheduling.
 
-### Task 3.3: Credit Card Repayment Specializer
-- **Scope:** Specialized transfer matching where destination account is of type `credit_card`. Sets `is_credit_card_repayment = TRUE` on `transfer_matches`.
-- **Files:** `internal/transfermatch/credit_card.go`.
-- **Unit Tests:**
-  - Repaying credit card from debit account decreases debit balance, decreases credit card debt balance, and produces **0** family expense.
-  - Annual card fee or interest fee classified as "Finance: Credit Card Fees" (real expense).
-- **Acceptance Criteria:** Total debt and assets update accurately without distorting monthly budget burn.
+### Task 3.3: Credit Card Repayment Specializer [IMPLEMENTED & VERIFIED]
+- **Scope:** Specialized transfer matching where destination account is of type `credit_card` and funding source is a non-credit account. Sets `is_credit_card_repayment = TRUE` on `transfer_matches` and strictly excludes card annual/service fees and interest charges from transfer matching so they remain real expenses.
+- **Files:** [`internal/transfermatch/credit_card.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/credit_card.go), [`internal/transfermatch/rules_test.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/rules_test.go), [`internal/transfermatch/matcher_integration_test.go`](file:///Volumes/work/work/go/family-finance/internal/transfermatch/matcher_integration_test.go).
+- **Verification Status:** **PASSED** (`TC-TR-03_CreditCardRepayment`, `CreditCardAnnualFeeExcluded`, and PG16 real-expense exclusion proof).
 
 ---
 

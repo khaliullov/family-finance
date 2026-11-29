@@ -246,3 +246,14 @@ Coding agents must verify the matcher against the following deterministic test s
 | **TC-TR-08** | Symmetric rejection defense | User rejects pair (Tx A, Tx B) | Engine evaluates candidate (Tx B, Tx A) on subsequent sync | Suppressed | Never proposed | Filter checks `LEAST(A, B) = LEAST(B, A)`; engine suppresses proposal in both directions. |
 | **TC-TR-09** | Transfer match entry ownership trigger | Tx C (unrelated) linked to Match(Tx A, Tx B) | Target `transfer_match_id` references match with source A, dest B | Rejected | Integrity Violation | `trg_validate_accounting_entry_transfer_match` aborts transaction with deferred constraint error. |
 | **TC-TR-10** | Transfer match endpoint immutability | Attempt `UPDATE transfer_matches SET source_bank_transaction_id = Tx C` | Existing match between Tx A and Tx B | Aborted | Exception | `trg_immutability_transfer_endpoints` aborts update; endpoints are strictly immutable. |
+
+---
+
+## 7. Stage 3 Implementation Notes (`internal/transfermatch` & Migration `000026`)
+
+- **Packages Implemented:** `internal/transfermatch/{models.go,rules.go,credit_card.go,matcher.go}` with unit and PostgreSQL 16 integration test suites (`rules_test.go`, `matcher_integration_test.go`).
+- **Auditable Explanations (`match_explanation` JSONB):** Migration `000026` adds `transfer_matches.match_explanation` storing the structured rule version, tier, scenario, evidence codes, time/posting/amount deltas, fee minor units, currencies, credit card repayment flag, and ambiguity metadata.
+- **Ambiguity Downgrade & Strict 1-to-1 Resolution:** When multiple candidate counterparties compete for the same source or destination transaction, Tier 1 auto-confirmation is automatically downgraded to Tier 2 (`suggested`) for user review, and bipartite selection guarantees at most one active match per transaction.
+- **Overflow-Safe Integer Fee Caps:** Tier 2B fee variance uses 128-bit integer arithmetic (`math/bits.Mul64` / `Div64`) with explicit ISO 4217 currency fixed caps (`RUB`, `USD`, `EUR`, `GBP`, `KZT`, `JPY`) and 1.50% (`150 bps`) proportional cap — zero floating-point monetary arithmetic.
+- **Cross-Endpoint 1:N & Lifecycle DB Guard:** Migration `000026` adds `trg_transfer_matches_integrity_guard` preventing any transaction from appearing as both source and destination across separate active matches, prohibiting resurrection of `rejected` matches, and blocking `family_worker` from altering manually `confirmed` matches.
+- **Global Canonical Lock Ordering:** All write paths (`MatchFamilyTransfers`, `ConfirmMatch`, `RejectMatch`, `ManualLink`) acquire `public.accounts ORDER BY id ASC FOR UPDATE` first, guaranteeing deadlock-free concurrency alongside `statement.Service`, `transaction.IngestBatch`, `transaction.SyncConnection`, and `categorizer.Service`.
