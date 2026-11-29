@@ -109,11 +109,11 @@ func (s *Service) CreateRule(
 			}
 		}
 
-		// Canonical account-first lock order when retroactive reprocessing will mutate entries
-		if req.ApplyRetroactively {
-			if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
-				return err
-			}
+		// Canonical account-first lock ordering (FINDING-3.3-002):
+		// Always lock family accounts BEFORE mutating categorization_rules so
+		// FK FOR KEY SHARE checks on accounts can never invert with DeleteRule/CategorizeFamilyEntries.
+		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+			return err
 		}
 
 		err := tx.QueryRow(ctx, `
@@ -245,11 +245,12 @@ func (s *Service) UpdateRule(
 			}
 		}
 
-		// Canonical account-first lock order before locking categorization_rules when reprocessing
-		if req.ApplyRetroactively {
-			if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
-				return err
-			}
+		// Canonical account-first lock ordering (FINDING-3.3-002):
+		// Always acquire account locks BEFORE locking categorization_rules FOR UPDATE so
+		// UpdateRule (even when ApplyRetroactively=false with account_id FK check) can never
+		// form an AB-BA deadlock (SQLSTATE 40P01) with DeleteRule or CategorizeFamilyEntries.
+		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+			return err
 		}
 
 		var oldCategoryID uuid.UUID

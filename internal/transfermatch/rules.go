@@ -586,41 +586,90 @@ func selectOptimalBipartiteMatches(pairs []CandidateMatch) []CandidateMatch {
 	sinkNode := 1 + L + R
 	numNodes := sinkNode + 1
 
+	// Exact 5-component lexicographic cost tuple (FINDING-3.3-001):
+	// Forms a totally ordered abelian group (Z^5, +, <_{lex}), eliminating ordinal-index
+	// corruption and bit-scaling bleed-through across multi-edge match sums.
+	// Objective hierarchy (subject to maximum cardinality):
+	//   1. tier     ASC (Tier 1 beats Tier 2)
+	//   2. confLoss ASC (higher ConfidenceBps sum preferred)
+	//   3. feeMinor ASC (exact 0-fee / lower total fee preferred)
+	//   4. deltaSec ASC (smaller total TimeDelta preferred)
+	//   5. tieRank  ASC (deterministic canonical UUID tie-breaker)
+	type lexCost struct {
+		tier     int64
+		confLoss int64
+		feeMinor int64
+		deltaSec int64
+		tieRank  int64
+	}
+	addCost := func(a, b lexCost) lexCost {
+		return lexCost{
+			tier:     a.tier + b.tier,
+			confLoss: a.confLoss + b.confLoss,
+			feeMinor: a.feeMinor + b.feeMinor,
+			deltaSec: a.deltaSec + b.deltaSec,
+			tieRank:  a.tieRank + b.tieRank,
+		}
+	}
+	negCost := func(a lexCost) lexCost {
+		return lexCost{
+			tier:     -a.tier,
+			confLoss: -a.confLoss,
+			feeMinor: -a.feeMinor,
+			deltaSec: -a.deltaSec,
+			tieRank:  -a.tieRank,
+		}
+	}
+	lessCost := func(a, b lexCost) bool {
+		if a.tier != b.tier {
+			return a.tier < b.tier
+		}
+		if a.confLoss != b.confLoss {
+			return a.confLoss < b.confLoss
+		}
+		if a.feeMinor != b.feeMinor {
+			return a.feeMinor < b.feeMinor
+		}
+		if a.deltaSec != b.deltaSec {
+			return a.deltaSec < b.deltaSec
+		}
+		return a.tieRank < b.tieRank
+	}
+
 	type flowEdge struct {
 		to, rev, cap int
-		cost         int64
+		cost         lexCost
 		pairIdx      int // index into sorted (-1 for non-pair edges)
 	}
 	adj := make([][]flowEdge, numNodes)
-	addEdge := func(u, v, cap int, cost int64, pairIdx int) {
+	addEdge := func(u, v, cap int, cost lexCost, pairIdx int) {
 		adj[u] = append(adj[u], flowEdge{to: v, rev: len(adj[v]), cap: cap, cost: cost, pairIdx: pairIdx})
-		adj[v] = append(adj[v], flowEdge{to: u, rev: len(adj[u]) - 1, cap: 0, cost: -cost, pairIdx: -1})
+		adj[v] = append(adj[v], flowEdge{to: u, rev: len(adj[u]) - 1, cap: 0, cost: negCost(cost), pairIdx: -1})
 	}
 
+	zeroCost := lexCost{}
 	for i := 0; i < L; i++ {
-		addEdge(srcNode, 1+i, 1, 0, -1)
+		addEdge(srcNode, 1+i, 1, zeroCost, -1)
 	}
 	for j := 0; j < R; j++ {
-		addEdge(1+L+j, sinkNode, 1, 0, -1)
+		addEdge(1+L+j, sinkNode, 1, zeroCost, -1)
 	}
 
-	// Exact integer edge cost encoding deterministic priority (FINDING-3.2-001):
-	// Lower cost = strictly preferred.
-	// Because `sorted` is already canonically ordered by
-	//   (Tier ASC, ConfidenceBps DESC, TimeDelta ASC, FeeMinor ASC, SourceTxID ASC, DestTxID ASC),
-	// weighting Tier (1e12) > (10000 - ConfidenceBps) (1e7) > canonical rank idx guarantees
-	// exact objective alignment with zero overflow and zero bleed-through regardless of Tier2MaxDelta.
 	for idx, p := range sorted {
 		u := 1 + leftIdx[p.SourceTxID]
 		v := 1 + L + rightIdx[p.DestTxID]
-		tierPenalty := int64(p.Tier) * 1_000_000_000_000
-		confPenalty := int64(10000-p.ConfidenceBps) * 10_000_000
-		cost := tierPenalty + confPenalty + int64(idx)
+		cost := lexCost{
+			tier:     int64(p.Tier),
+			confLoss: int64(10000 - p.ConfidenceBps),
+			feeMinor: p.FeeMinor,
+			deltaSec: int64(p.TimeDelta.Seconds()),
+			tieRank:  int64(idx),
+		}
 		addEdge(u, v, 1, cost, idx)
 	}
 
-	const infCost = int64(1 << 60)
-	dist := make([]int64, numNodes)
+	infCost := lexCost{tier: int64(1 << 60)}
+	dist := make([]lexCost, numNodes)
 	parentNode := make([]int, numNodes)
 	parentEdge := make([]int, numNodes)
 	inQueue := make([]bool, numNodes)
@@ -633,7 +682,7 @@ func selectOptimalBipartiteMatches(pairs []CandidateMatch) []CandidateMatch {
 			parentEdge[i] = -1
 			inQueue[i] = false
 		}
-		dist[srcNode] = 0
+		dist[srcNode] = zeroCost
 		queue = queue[:0]
 		queue = append(queue, srcNode)
 		inQueue[srcNode] = true
@@ -642,13 +691,16 @@ func selectOptimalBipartiteMatches(pairs []CandidateMatch) []CandidateMatch {
 			u := queue[head]
 			inQueue[u] = false
 			for ei, e := range adj[u] {
-				if e.cap > 0 && dist[u]+e.cost < dist[e.to] {
-					dist[e.to] = dist[u] + e.cost
-					parentNode[e.to] = u
-					parentEdge[e.to] = ei
-					if !inQueue[e.to] {
-						queue = append(queue, e.to)
-						inQueue[e.to] = true
+				if e.cap > 0 {
+					cand := addCost(dist[u], e.cost)
+					if lessCost(cand, dist[e.to]) {
+						dist[e.to] = cand
+						parentNode[e.to] = u
+						parentEdge[e.to] = ei
+						if !inQueue[e.to] {
+							queue = append(queue, e.to)
+							inQueue[e.to] = true
+						}
 					}
 				}
 			}
