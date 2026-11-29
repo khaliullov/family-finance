@@ -451,11 +451,12 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 			}
 
 			// If an incoming card is primary, clear is_primary on existing cards for this account first
+			// (NULL-safe IS DISTINCT FROM ensures manual primary cards with external_id IS NULL are also cleared).
 			if designatedPrimaryExtID != nil {
 				_, err := tx.Exec(syncCtx, `
 					UPDATE public.cards
 					SET is_primary = FALSE, updated_at = NOW()
-					WHERE family_id = $1 AND account_id = $2 AND is_primary = TRUE AND external_id != $3
+					WHERE family_id = $1 AND account_id = $2 AND is_primary = TRUE AND external_id IS DISTINCT FROM $3
 				`, familyID, accID, *designatedPrimaryExtID)
 				if err != nil {
 					return fmt.Errorf("failed to clear existing primary cards: %w", err)

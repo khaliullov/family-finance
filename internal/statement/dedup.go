@@ -1292,71 +1292,157 @@ const (
 	lifecycleMaxDeltaFromAuth = 14 * 24 * time.Hour
 
 	// Centralized, conservative settlement amount variance bounds (pure integer basis points,
-	// 10000 bps = 100%). Micro-holds below 100 minor units (< 1.00 currency unit) always require
-	// an exact amount match.
-	//
-	// Policy tiers (Stage 6B.21 / FINDING-6B20-003):
-	//   1. General same-currency retail (non-tipping or unknown MCC):
-	//      - Both op & account amount changed: <= 2% (200 bps) AND <= 5,000 minor units (50.00).
-	//        Prevents distinct retail purchases (e.g., supermarket -500 vs -590 RUB or electronics
-	//        -25,000 vs -30,000 RUB) from silently auto-merging.
-	//      - Original op amount unchanged, only account billing amount changed (network/clearing fee):
-	//        <= 6% (600 bps) AND <= 10,000 minor units (100.00).
-	//   2. Documented tipping / pre-authorization MCCs ONLY (ISO 18245 MCC 5811/5812/5813/5814/
-	//      4121/7011/7512; NEVER inferred from merchant name text):
-	//      - <= 15% (1500 bps) AND <= 150,000 minor units (1,500.00).
-	//   3. Cross-currency pure FX settlement (op currency != account currency, exact op amount):
-	//      - <= 10% (1000 bps) AND <= 250,000 minor units (2,500.00) HARD absolute cap
-	//        (with 2-minor-unit rounding floor on tiny FX amounts, capped at <= base).
-	//   4. Cross-currency combined tip + FX (op currency != account currency, op amount also changed):
-	//      - Permitted ONLY for documented tipping MCCs: op <= 15% & <= 50,000 minor units,
-	//        account <= 20% & <= 250,000 minor units. Non-tipping/unknown MCC fails closed.
-	settlementMinVarianceBaseMinor          uint64 = 100
-	settlementGeneralBothChangedMaxBps      uint64 = 200     // 2% max relative delta for non-tipping retail
-	settlementGeneralBothChangedMaxAbsMinor uint64 = 5_000   // 50.00 absolute cap for non-tipping retail
-	settlementGeneralBillingOnlyMaxBps      uint64 = 600     // 6% max billing-only clearing adjustment (exact op amount)
-	settlementGeneralBillingOnlyMaxAbsMinor uint64 = 10_000  // 100.00 absolute cap for billing-only adjustment
-	settlementTipSameCurMaxBps              uint64 = 1500    // 15% max relative delta for documented tipping MCCs
-	settlementTipSameCurMaxAbsMinor         uint64 = 150_000 // 1,500.00 absolute cap for documented tipping MCCs
-	settlementFXOnlyMaxBps                  uint64 = 1000    // 10% max pure FX rate move (exact op amount)
-	settlementFXOnlyMaxAbsMinor             uint64 = 250_000 // 2,500.00 hard absolute cap for pure FX
-	settlementFXPlusTipOpMaxBps             uint64 = 1500    // 15% max op-currency delta on tipping MCC cross-currency
-	settlementFXPlusTipOpMaxAbsMinor        uint64 = 50_000  // 500.00 op-currency absolute cap on tipping MCC cross-currency
-	settlementFXPlusTipAccMaxBps            uint64 = 2000    // 20% max account-currency delta on tipping MCC cross-currency
-	settlementFXPlusTipAccMaxAbsMinor       uint64 = 250_000 // 2,500.00 account-currency absolute cap on combined FX+tip
-	settlementFXRoundingFloorMinor          uint64 = 2       // 2 minor units rounding floor for tiny FX conversions
+	// Integer-only relative settlement variance limits (basis points: 100 bps = 1%, 10000 bps = 100%).
+	// Absolute minor-unit caps are defined per ISO 4217 currency in currencySettlementPolicies below
+	// (Stage 6B.23 / LIMITATION-6B22-003) — unknown currencies fail closed to exact match only.
+	settlementGeneralBothChangedMaxBps uint64 = 200  // 2% max relative delta for non-tipping retail
+	settlementGeneralBillingOnlyMaxBps uint64 = 600  // 6% max billing-only clearing adjustment (exact op amount)
+	settlementTipSameCurMaxBps         uint64 = 1500 // 15% max relative delta for trusted tipping MCCs
+	settlementFXOnlyMaxBps             uint64 = 1000 // 10% max pure FX rate move (exact op amount)
+	settlementFXPlusTipOpMaxBps        uint64 = 1500 // 15% max op-currency delta on tipping MCC cross-currency
+	settlementFXPlusTipAccMaxBps       uint64 = 2000 // 20% max account-currency delta on tipping MCC cross-currency
 )
 
-// tippingEligibleMCCs enumerates ISO 18245 merchant category codes where card-network tipping
-// or pre-authorization hold adjustments are standard banking practice. Tipping eligibility is
-// NEVER inferred from merchant names.
+// CurrencySettlementPolicy defines deterministic, integer-only, currency-calibrated minor-unit
+// thresholds for automatic pending->posted settlement matching.
+//
+// Financial rationale per supported currency (no external FX dependency, no float arithmetic):
+//   - RUB (2 decimals, kopecks): Preserves exact Stage 6B.21 thresholds without relaxation:
+//     50 RUB retail rounding, 100 RUB billing-only, 1,500 RUB tipping MCC, 2,500 RUB pure FX,
+//     500 RUB op / 2,500 RUB acc combined FX+tip.
+//   - USD (2 decimals, cents): Conservative major-currency bounds preventing multi-hundred-dollar
+//     auto-merges: $1.00 retail, $2.00 billing-only, $25.00 tipping MCC, $50.00 pure FX.
+//   - EUR (2 decimals, cents): Parallel to USD: €1.00 retail, €2.00 billing-only, €25.00 tip, €50.00 FX.
+//   - GBP (2 decimals, pence): Tighter nominal cap reflecting higher unit value: £1.00 / £2.00 / £20.00 / £40.00.
+//   - KZT (2 decimals, tiyn): Conservative ~5x RUB nominal scale: 250 / 500 / 7,500 / 12,500 KZT.
+//   - JPY (0 decimals, yen): Zero-decimal ISO 4217 exponent (1 minor unit = ¥1):
+//     ¥100 micro-hold floor, ¥150 retail, ¥300 billing-only, ¥3,500 tip, ¥7,500 FX.
+//   - Unknown/unlisted currencies: FAIL CLOSED to exact settlement match only (manual review required).
+type CurrencySettlementPolicy struct {
+	Decimals                 uint8  // ISO 4217 minor-unit exponent (e.g. 2 for RUB/USD/EUR/GBP/KZT, 0 for JPY)
+	MinVarianceBaseMinor     uint64 // Holds strictly below this minor-unit amount require exact match
+	GeneralBothChangedMaxAbs uint64 // Tier 1b: non-tipping/unknown MCC, both amounts changed (<= 2%)
+	GeneralBillingOnlyMaxAbs uint64 // Tier 1a: non-tipping/unknown MCC, exact opAmount (<= 6%)
+	TipSameCurMaxAbs         uint64 // Tier 2: trusted tipping MCC same-currency (<= 15%)
+	FXOnlyMaxAbs             uint64 // Tier 3: pure FX account-currency hard cap (<= 10%, exact opAmount)
+	FXPlusTipOpMaxAbs        uint64 // Tier 4: combined FX+tip operation-currency hard cap (<= 15%)
+	FXPlusTipAccMaxAbs       uint64 // Tier 4: combined FX+tip account-currency hard cap (<= 20%)
+	FXRoundingFloorMinor     uint64 // Rounding floor for tiny FX conversions (never bypasses FXOnlyMaxAbs)
+}
+
+var currencySettlementPolicies = map[string]CurrencySettlementPolicy{
+	"RUB": {
+		Decimals:                 2,
+		MinVarianceBaseMinor:     100,     // 1.00 RUB
+		GeneralBothChangedMaxAbs: 5_000,   // 50.00 RUB
+		GeneralBillingOnlyMaxAbs: 10_000,  // 100.00 RUB
+		TipSameCurMaxAbs:         150_000, // 1,500.00 RUB
+		FXOnlyMaxAbs:             250_000, // 2,500.00 RUB
+		FXPlusTipOpMaxAbs:        50_000,  // 500.00 RUB
+		FXPlusTipAccMaxAbs:       250_000, // 2,500.00 RUB
+		FXRoundingFloorMinor:     2,       // 0.02 RUB
+	},
+	"USD": {
+		Decimals:                 2,
+		MinVarianceBaseMinor:     100,   // $1.00
+		GeneralBothChangedMaxAbs: 100,   // $1.00
+		GeneralBillingOnlyMaxAbs: 200,   // $2.00
+		TipSameCurMaxAbs:         2_500, // $25.00
+		FXOnlyMaxAbs:             5_000, // $50.00
+		FXPlusTipOpMaxAbs:        2_500, // $25.00
+		FXPlusTipAccMaxAbs:       5_000, // $50.00
+		FXRoundingFloorMinor:     2,     // $0.02
+	},
+	"EUR": {
+		Decimals:                 2,
+		MinVarianceBaseMinor:     100,   // €1.00
+		GeneralBothChangedMaxAbs: 100,   // €1.00
+		GeneralBillingOnlyMaxAbs: 200,   // €2.00
+		TipSameCurMaxAbs:         2_500, // €25.00
+		FXOnlyMaxAbs:             5_000, // €50.00
+		FXPlusTipOpMaxAbs:        2_500, // €25.00
+		FXPlusTipAccMaxAbs:       5_000, // €50.00
+		FXRoundingFloorMinor:     2,     // €0.02
+	},
+	"GBP": {
+		Decimals:                 2,
+		MinVarianceBaseMinor:     100,   // £1.00
+		GeneralBothChangedMaxAbs: 100,   // £1.00
+		GeneralBillingOnlyMaxAbs: 200,   // £2.00
+		TipSameCurMaxAbs:         2_000, // £20.00
+		FXOnlyMaxAbs:             4_000, // £40.00
+		FXPlusTipOpMaxAbs:        2_000, // £20.00
+		FXPlusTipAccMaxAbs:       4_000, // £40.00
+		FXRoundingFloorMinor:     2,     // £0.02
+	},
+	"KZT": {
+		Decimals:                 2,
+		MinVarianceBaseMinor:     100,       // 1.00 KZT
+		GeneralBothChangedMaxAbs: 25_000,    // 250.00 KZT
+		GeneralBillingOnlyMaxAbs: 50_000,    // 500.00 KZT
+		TipSameCurMaxAbs:         750_000,   // 7,500.00 KZT
+		FXOnlyMaxAbs:             1_250_000, // 12,500.00 KZT
+		FXPlusTipOpMaxAbs:        250_000,   // 2,500.00 KZT
+		FXPlusTipAccMaxAbs:       1_250_000, // 12,500.00 KZT
+		FXRoundingFloorMinor:     2,         // 0.02 KZT
+	},
+	"JPY": {
+		Decimals:                 0,
+		MinVarianceBaseMinor:     100,   // ¥100 (0-decimal currency: 1 minor unit = ¥1)
+		GeneralBothChangedMaxAbs: 150,   // ¥150
+		GeneralBillingOnlyMaxAbs: 300,   // ¥300
+		TipSameCurMaxAbs:         3_500, // ¥3,500
+		FXOnlyMaxAbs:             7_500, // ¥7,500
+		FXPlusTipOpMaxAbs:        3_500, // ¥3,500
+		FXPlusTipAccMaxAbs:       7_500, // ¥7,500
+		FXRoundingFloorMinor:     2,     // ¥2
+	},
+}
+
+func lookupCurrencySettlementPolicy(currency string) (CurrencySettlementPolicy, bool) {
+	pol, ok := currencySettlementPolicies[strings.ToUpper(strings.TrimSpace(currency))]
+	return pol, ok
+}
+
+// tippingEligibleMCCs enumerates ISO 18245 merchant category codes where card-network post-auth
+// gratuity/tip adjustments are standard practice. Tipping eligibility is NEVER inferred from
+// merchant names or descriptions.
+//
+// Stage 6B.23 review removed:
+//   - 7512 (Automobile Rental Agency): security-deposit pre-auths, fuel/damage/toll adjustments
+//     are not tipping adjustments and must route to manual review.
+//   - 7011 (Lodging - Hotels/Motels/Resorts): incidental security holds and split room/ancillary
+//     folios carry high conflation risk and must route to manual review.
 var tippingEligibleMCCs = map[int]struct{}{
 	4121: {}, // Taxicabs and Limousines
 	5811: {}, // Caterers
 	5812: {}, // Eating Places, Restaurants
 	5813: {}, // Drinking Places (Alcoholic Beverages) - Bars, Taverns
 	5814: {}, // Fast Food Restaurants / Coffee Shops
-	7011: {}, // Lodging - Hotels, Motels, Resorts
-	7512: {}, // Automobile Rental Agency
 }
 
-// isTippingEligibleMCCPair reports whether the MCC evidence on the existing hold and incoming
-// row proves tipping/pre-auth eligibility without contradiction. If either side carries a
-// non-tipping MCC (e.g. 5411 supermarket, 5732 electronics) or neither side provides a valid
-// tipping MCC, returns false (fail closed to strict general bounds).
+func isValidISO18245MCC(mcc *int) bool {
+	return mcc != nil && *mcc >= 1 && *mcc <= 9999
+}
+
+// isTippingEligibleMCCPair enforces strict MCC provenance and compatibility (Stage 6B.23 / LIMITATION-6B22-002):
+//  1. Existing bank_transactions.mcc (exMCC) MUST be present, valid (1..9999), and in tippingEligibleMCCs.
+//     CSV/statement-supplied stMCC ALONE can NEVER widen automatic settlement tolerance when exMCC is NULL.
+//  2. If incoming stMCC is present, it MUST be valid (1..9999) AND equal to *exMCC (contradictory MCCs —
+//     even two different tipping MCCs such as 5812 vs 5813 — fail closed to general bounds).
+//  3. If exMCC is a trusted tipping MCC and stMCC is NULL (statement export omits MCC), trusted exMCC applies.
 func isTippingEligibleMCCPair(exMCC, stMCC *int) bool {
-	exValid := exMCC != nil && *exMCC > 0
-	stValid := stMCC != nil && *stMCC > 0
-	if !exValid && !stValid {
+	if !isValidISO18245MCC(exMCC) {
 		return false
 	}
-	if exValid {
-		if _, ok := tippingEligibleMCCs[*exMCC]; !ok {
+	if _, ok := tippingEligibleMCCs[*exMCC]; !ok {
+		return false
+	}
+	if stMCC != nil {
+		if !isValidISO18245MCC(stMCC) {
 			return false
 		}
-	}
-	if stValid {
-		if _, ok := tippingEligibleMCCs[*stMCC]; !ok {
+		if *stMCC != *exMCC {
 			return false
 		}
 	}
@@ -1469,9 +1555,16 @@ func isSettlementAmountWithinBounds(
 	if (exAccountAmount == 0) != (stAccountAmount == 0) || (exOpAmount == 0) != (stOpAmount == 0) {
 		return false
 	}
-	// Exact settlement is always valid regardless of magnitude.
+	// Exact settlement is always valid regardless of magnitude or currency policy.
 	if exAccountAmount == stAccountAmount && exOpAmount == stOpAmount {
 		return true
+	}
+
+	// Non-zero variance requires an explicitly calibrated currency policy for the account currency.
+	// Unknown/unlisted currencies fail closed to manual review (never silently auto-settled).
+	accPolicy, accSupported := lookupCurrencySettlementPolicy(exAccC)
+	if !accSupported {
+		return false
 	}
 
 	baseAcc := absUint64(exAccountAmount)
@@ -1483,42 +1576,46 @@ func isSettlementAmountWithinBounds(
 	// Cross-currency FX settlement (original operation currency != account billing currency)
 	if !strings.EqualFold(exOpC, exAccC) {
 		if exOpAmount == stOpAmount {
-			// Pure FX clearing: enforce BOTH relative cap (10%) AND hard absolute cap (250,000 minor units).
-			if baseAcc < settlementMinVarianceBaseMinor {
-				return diffAcc <= settlementFXRoundingFloorMinor && diffAcc <= baseAcc
+			// Pure FX clearing: enforce BOTH relative cap (10%) AND currency-calibrated hard absolute cap.
+			if baseAcc < accPolicy.MinVarianceBaseMinor {
+				return diffAcc <= accPolicy.FXRoundingFloorMinor && diffAcc <= baseAcc
 			}
-			if diffAcc > settlementFXOnlyMaxAbsMinor {
+			if diffAcc > accPolicy.FXOnlyMaxAbs {
 				return false
 			}
-			return withinBasisPoints128(diffAcc, baseAcc, settlementFXOnlyMaxBps) || diffAcc <= settlementFXRoundingFloorMinor
+			return withinBasisPoints128(diffAcc, baseAcc, settlementFXOnlyMaxBps) || diffAcc <= accPolicy.FXRoundingFloorMinor
 		}
-		// Combined tip + FX change: strictly restricted to documented tipping MCCs.
+		// Combined tip + FX change: strictly restricted to trusted tipping MCCs AND supported op currency.
 		if !tippingEligible {
 			return false
 		}
-		if baseOp < settlementMinVarianceBaseMinor || baseAcc < settlementMinVarianceBaseMinor {
+		opPolicy, opSupported := lookupCurrencySettlementPolicy(exOpC)
+		if !opSupported {
 			return false
 		}
-		if diffOp > settlementFXPlusTipOpMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementFXPlusTipOpMaxBps) {
+		if baseOp < opPolicy.MinVarianceBaseMinor || baseAcc < accPolicy.MinVarianceBaseMinor {
 			return false
 		}
-		if diffAcc > settlementFXPlusTipAccMaxAbsMinor {
+		if diffOp > opPolicy.FXPlusTipOpMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementFXPlusTipOpMaxBps) {
+			return false
+		}
+		if diffAcc > accPolicy.FXPlusTipAccMaxAbs {
 			return false
 		}
 		return withinBasisPoints128(diffAcc, baseAcc, settlementFXPlusTipAccMaxBps)
 	}
 
-	// Same-currency settlement: micro-holds (< 1.00 unit) require exact amount match.
-	if baseAcc < settlementMinVarianceBaseMinor || baseOp < settlementMinVarianceBaseMinor {
+	// Same-currency settlement: micro-holds below currency floor require exact amount match.
+	if baseAcc < accPolicy.MinVarianceBaseMinor || baseOp < accPolicy.MinVarianceBaseMinor {
 		return false
 	}
 
-	// Tier 2: Documented tipping/pre-auth MCCs only (15% relative, 150,000 minor-unit cap).
+	// Tier 2: Trusted tipping MCCs only (15% relative, currency-calibrated absolute cap).
 	if tippingEligible {
-		if diffAcc > settlementTipSameCurMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementTipSameCurMaxBps) {
+		if diffAcc > accPolicy.TipSameCurMaxAbs || !withinBasisPoints128(diffAcc, baseAcc, settlementTipSameCurMaxBps) {
 			return false
 		}
-		if diffOp > settlementTipSameCurMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementTipSameCurMaxBps) {
+		if diffOp > accPolicy.TipSameCurMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementTipSameCurMaxBps) {
 			return false
 		}
 		return true
@@ -1526,17 +1623,17 @@ func isSettlementAmountWithinBounds(
 
 	// Tier 1a: Non-tipping/unknown MCC where original operation amount is exact and only billing amount shifted.
 	if exOpAmount == stOpAmount {
-		if diffAcc > settlementGeneralBillingOnlyMaxAbsMinor {
+		if diffAcc > accPolicy.GeneralBillingOnlyMaxAbs {
 			return false
 		}
 		return withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBillingOnlyMaxBps)
 	}
 
-	// Tier 1b: Non-tipping/unknown MCC where both amounts changed (strict 2% / 5,000 minor-unit cap).
-	if diffAcc > settlementGeneralBothChangedMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBothChangedMaxBps) {
+	// Tier 1b: Non-tipping/unknown MCC where both amounts changed (strict 2% / currency-calibrated cap).
+	if diffAcc > accPolicy.GeneralBothChangedMaxAbs || !withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBothChangedMaxBps) {
 		return false
 	}
-	if diffOp > settlementGeneralBothChangedMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementGeneralBothChangedMaxBps) {
+	if diffOp > accPolicy.GeneralBothChangedMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementGeneralBothChangedMaxBps) {
 		return false
 	}
 	return true

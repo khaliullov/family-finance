@@ -96,9 +96,36 @@ func lenPrefixField(val string) string {
 	return strconv.Itoa(len(val)) + ":" + val + ";"
 }
 
-// computeStagedIdentityDigest computes a collision-free length-prefixed SHA-256 digest over all
-// identity-bearing attributes of a staged row and its batch/row revisions, matching PostgreSQL
-// public.compute_staged_identity_digest byte-for-byte.
+// computeStagedRowIdentityDigest computes a collision-free length-prefixed SHA-256 digest over
+// all per-row identity-bearing attributes of a staged row (bound to row.RowRevision, independent
+// of batch-wide batch_revision so multi-row batches with multiple manual overrides promote cleanly),
+// matching PostgreSQL public.compute_staged_row_identity_digest byte-for-byte.
+func computeStagedRowIdentityDigest(row *StagedBankTransaction) string {
+	var b strings.Builder
+	b.WriteString(lenPrefixField(row.FamilyID.String()))
+	b.WriteString(lenPrefixField(row.AccountID.String()))
+	b.WriteString(lenPrefixField(row.BatchID.String()))
+	b.WriteString(lenPrefixField(row.ID.String()))
+	b.WriteString(lenPrefixField(strconv.Itoa(row.RowRevision)))
+	b.WriteString(lenPrefixField(strings.TrimSpace(row.OperationType)))
+	b.WriteString(lenPrefixField(strings.ToLower(strings.TrimSpace(row.BookingStatus))))
+	b.WriteString(lenPrefixField(strconv.FormatInt(row.AmountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(row.Currency))))
+	b.WriteString(lenPrefixField(strconv.FormatInt(row.AccountAmountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(row.AccountCurrency))))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(row.SourceExternalID))))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(row.CardMask))))
+	b.WriteString(lenPrefixField(formatCanonicalUTCTime(row.TransactionTime)))
+	b.WriteString(lenPrefixField(formatCanonicalOptUTCTime(row.SettledTime)))
+	b.WriteString(lenPrefixField(row.RawDescription))
+	b.WriteString(lenPrefixField(derefStr(row.MerchantName)))
+	b.WriteString(lenPrefixField(row.ImportFingerprint))
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// computeStagedIdentityDigest computes a legacy batch-revision-coupled SHA-256 digest matching
+// Migration 000024 public.compute_staged_identity_digest.
 func computeStagedIdentityDigest(row *StagedBankTransaction, batchRevision int) string {
 	var b strings.Builder
 	b.WriteString(lenPrefixField(row.FamilyID.String()))
@@ -206,17 +233,16 @@ func validateHardLifecycleInvariants(
 
 // consumeDBStagedLifecycleOverride invokes the DB-enforced SECURITY DEFINER routine
 // public.consume_staged_lifecycle_override to verify and atomically consume a single-use,
-// revision-bound, digest-bound manual override from public.staged_lifecycle_overrides.
+// per-row revision-bound, digest-bound manual override from public.staged_lifecycle_overrides.
 func consumeDBStagedLifecycleOverride(
 	ctx context.Context,
 	tx pgx.Tx,
 	familyID, accountID, batchID uuid.UUID,
 	row *StagedBankTransaction,
-	batchRevision int,
 	ex *externalIDExistingTx,
 	action string,
 ) (bool, error) {
-	expectedStagedDigest := computeStagedIdentityDigest(row, batchRevision)
+	expectedStagedDigest := computeStagedRowIdentityDigest(row)
 	expectedTargetDigest := computeExistingTxIdentityDigest(ex)
 	var consumed bool
 	err := tx.QueryRow(ctx, `
@@ -648,12 +674,11 @@ func (s *Service) UpdateStagedRow(
 	err := database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
 		// 1. Lock batch FOR UPDATE
 		var batchStatus string
-		var batchRevision int
 		err := tx.QueryRow(ctx, `
-			SELECT status, batch_revision FROM public.statement_import_batches
+			SELECT status FROM public.statement_import_batches
 			WHERE family_id = $1 AND id = $2
 			FOR UPDATE
-		`, familyID, batchID).Scan(&batchStatus, &batchRevision)
+		`, familyID, batchID).Scan(&batchStatus)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrBatchNotFound
@@ -772,7 +797,7 @@ func (s *Service) UpdateStagedRow(
 			postUpdateRow := *row
 			postUpdateRow.OperationType = effectiveOpType
 			postUpdateRow.RowRevision = row.RowRevision + 1
-			expectedStagedDigest := computeStagedIdentityDigest(&postUpdateRow, batchRevision+1)
+			expectedStagedDigest := computeStagedRowIdentityDigest(&postUpdateRow)
 			expectedTargetDigest := computeExistingTxIdentityDigest(targetEx)
 
 			var overrideID uuid.UUID
@@ -832,7 +857,7 @@ func (s *Service) UpdateStagedRow(
 			"matched_existing_tx_id": effectiveMatchedID,
 			"batch_revision":         newBatchRev,
 			"row_revision":           postRow.RowRevision,
-			"staged_identity_digest": computeStagedIdentityDigest(&postRow, newBatchRev),
+			"staged_identity_digest": computeStagedRowIdentityDigest(&postRow),
 		}
 		if err := recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", rowID, "staged_row_updated", map[string]any{
 			"category_id":            row.CategoryID,
@@ -1594,7 +1619,7 @@ func (s *Service) PromoteBatch(
 				if err := validateHardLifecycleInvariants(&row, row.OperationType, targetEx, ResolutionActionApplySettlement, false); err != nil {
 					return fmt.Errorf("%w: promotion-time settlement invariant conflict for row %d against target %s (%v)", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id, err)
 				}
-				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, batchRevision, targetEx, ResolutionActionApplySettlement)
+				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, targetEx, ResolutionActionApplySettlement)
 				if err != nil {
 					return fmt.Errorf("failed to verify manual settlement override for row %d: %w", row.RowIndex, err)
 				}
@@ -1646,7 +1671,7 @@ func (s *Service) PromoteBatch(
 				if err := validateHardLifecycleInvariants(&row, row.OperationType, targetEx, ResolutionActionReleasePending, true); err != nil {
 					return fmt.Errorf("%w: promotion-time cancellation invariant conflict for row %d against target %s (%v)", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id, err)
 				}
-				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, batchRevision, targetEx, ResolutionActionReleasePending)
+				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, targetEx, ResolutionActionReleasePending)
 				if err != nil {
 					return fmt.Errorf("failed to verify manual cancellation override for row %d: %w", row.RowIndex, err)
 				}

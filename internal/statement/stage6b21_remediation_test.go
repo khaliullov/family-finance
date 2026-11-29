@@ -361,8 +361,11 @@ func TestStage6B21_Finding001_UnforgeableManualLifecycleOverride(t *testing.T) {
 				},
 			},
 			{
-				name: "batch_revision_changed",
+				name: "batch_revision_changed_after_approval",
 				mutate: func(t *testing.T, famID, usrID, batchID, rowID, txID uuid.UUID) {
+					if _, err := svc.ApproveBatch(ctx, famID, usrID, batchID, ApproveBatchRequest{}); err != nil {
+						t.Fatalf("ApproveBatch failed: %v", err)
+					}
 					if _, err := adminPool.Exec(ctx, `UPDATE public.statement_import_batches SET batch_revision = batch_revision + 1 WHERE id = $1`, batchID); err != nil {
 						t.Fatalf("bump batch_revision failed: %v", err)
 					}
@@ -390,11 +393,17 @@ func TestStage6B21_Finding001_UnforgeableManualLifecycleOverride(t *testing.T) {
 					t.Fatalf("UpdateStagedRow failed: %v", err)
 				}
 				tc.mutate(t, fam, usr, b.ID, r.ID, txID)
-				if _, err := svc.ApproveBatch(ctx, fam, usr, b.ID, ApproveBatchRequest{}); err != nil {
-					t.Fatalf("ApproveBatch failed: %v", err)
-				}
-				if _, err := svc.PromoteBatch(ctx, fam, usr, b.ID); !errors.Is(err, ErrUnresolvedStagedRows) {
-					t.Fatalf("SECURITY VIOLATION (%s): stale override was accepted at PromoteBatch! err=%v", tc.name, err)
+				if tc.name == "batch_revision_changed_after_approval" {
+					if _, err := svc.PromoteBatch(ctx, fam, usr, b.ID); !errors.Is(err, ErrRevisionMismatch) {
+						t.Fatalf("SECURITY VIOLATION (%s): post-approval batch_revision bump was not rejected with ErrRevisionMismatch! err=%v", tc.name, err)
+					}
+				} else {
+					if _, err := svc.ApproveBatch(ctx, fam, usr, b.ID, ApproveBatchRequest{}); err != nil {
+						t.Fatalf("ApproveBatch failed: %v", err)
+					}
+					if _, err := svc.PromoteBatch(ctx, fam, usr, b.ID); !errors.Is(err, ErrUnresolvedStagedRows) {
+						t.Fatalf("SECURITY VIOLATION (%s): stale override was accepted at PromoteBatch! err=%v", tc.name, err)
+					}
 				}
 				if tc.name != "target_tx_already_cancelled" {
 					assertPendingUntouched(t, fam, txID, -10000)
