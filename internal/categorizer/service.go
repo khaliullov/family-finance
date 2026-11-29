@@ -351,6 +351,13 @@ func (s *Service) DeleteRule(ctx context.Context, familyID, userID, ruleID uuid.
 	}
 
 	return database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
+		// Canonical account-first lock ordering (FINDING-3.2-003):
+		// Prevents SQLSTATE 23503 FK race if CategorizeFamilyEntries is concurrently
+		// categorizing entries with this rule ID in the same family.
+		if err := lockAccountsForCategorization(ctx, tx, familyID, nil); err != nil {
+			return err
+		}
+
 		var creatorID uuid.UUID
 		var ruleScope string
 		err := tx.QueryRow(ctx, `

@@ -171,3 +171,66 @@ func TestStage31_AuditRegressions_PG16_UserRuleOwnership_WorkerForgery_And_Concu
 		t.Fatalf("manual category lost under concurrency! got cat=%s src=%q want cat=%s src='manual'", finalCat, finalSrc, eduID)
 	}
 }
+
+// TestStage32_DeleteRuleVsCategorize_NoFKRace verifies FINDING-3.2-003:
+// concurrent DeleteRule and worker CategorizeFamilyEntries serialize cleanly via
+// canonical account-first locking with zero SQLSTATE 23503 FK errors and zero deadlocks.
+func TestStage32_DeleteRuleVsCategorize_NoFKRace(t *testing.T) {
+	ctx := context.Background()
+	appPool, workerPool := openCatPools(t)
+	appSvc := NewService(appPool)
+	workerSvc := NewService(workerPool)
+
+	fam := setupCatTenant(t, appPool, "s32del")
+	for round := 0; round < 10; round++ {
+		_, ent := seedBankTxAndEntry(t, appPool, fam, -10000-int64(round), "RUB", "purchase",
+			fmt.Sprintf("DelRaceShop_%d", round), "DelRaceShop", nil, nil, nil)
+		rule, _, err := appSvc.CreateRule(ctx, fam.famID, fam.userID, CreateRuleRequest{
+			CategoryID: fam.cats["Groceries"], Priority: 10, Scope: RuleScopeFamily,
+			RuleType: RuleTypeMerchantNameContains, MatchValue: fmt.Sprintf("delraceshop_%d", round),
+		})
+		if err != nil {
+			t.Fatalf("round %d CreateRule: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, 3)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- appSvc.DeleteRule(ctx, fam.famID, fam.userID, rule.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := workerSvc.CategorizeFamilyEntries(ctx, fam.famID, CategorizeOptions{ReprocessAuto: true})
+			errCh <- err
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- appSvc.SetManualCategory(ctx, fam.famID, fam.userID, ent, fam.cats["Education"], "manual wins")
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("round %d DeleteRule vs Categorize race failed: %v", round, err)
+			}
+		}
+		var gotCat uuid.UUID
+		var gotSrc string
+		if err := database.WithFamilyTx(ctx, appPool, fam.famID, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT category_id, category_source FROM public.accounting_entries WHERE id = $1`, ent).
+				Scan(&gotCat, &gotSrc)
+		}); err != nil {
+			t.Fatalf("round %d inspect entry: %v", round, err)
+		}
+		if gotCat != fam.cats["Education"] || gotSrc != "manual" {
+			t.Fatalf("round %d manual category lost: cat=%s src=%q", round, gotCat, gotSrc)
+		}
+	}
+}

@@ -604,17 +604,18 @@ func selectOptimalBipartiteMatches(pairs []CandidateMatch) []CandidateMatch {
 		addEdge(1+L+j, sinkNode, 1, 0, -1)
 	}
 
-	// Exact integer edge cost encoding deterministic priority:
+	// Exact integer edge cost encoding deterministic priority (FINDING-3.2-001):
 	// Lower cost = strictly preferred.
-	// Using rank index from canonical sorted order (0..len-1) guarantees exact total order
-	// with zero overflow and zero float math, while preferring Tier 1 > Tier 2 strongly.
+	// Because `sorted` is already canonically ordered by
+	//   (Tier ASC, ConfidenceBps DESC, TimeDelta ASC, FeeMinor ASC, SourceTxID ASC, DestTxID ASC),
+	// weighting Tier (1e12) > (10000 - ConfidenceBps) (1e7) > canonical rank idx guarantees
+	// exact objective alignment with zero overflow and zero bleed-through regardless of Tier2MaxDelta.
 	for idx, p := range sorted {
 		u := 1 + leftIdx[p.SourceTxID]
 		v := 1 + L + rightIdx[p.DestTxID]
-		// Strong tier preference + exact canonical rank tie-breaker
-		tierPenalty := int64(p.Tier) * 1_000_000_000
-		deltaPenalty := int64(p.TimeDelta.Seconds()) * 1_000
-		cost := tierPenalty + deltaPenalty + int64(idx)
+		tierPenalty := int64(p.Tier) * 1_000_000_000_000
+		confPenalty := int64(10000-p.ConfidenceBps) * 10_000_000
+		cost := tierPenalty + confPenalty + int64(idx)
 		addEdge(u, v, 1, cost, idx)
 	}
 

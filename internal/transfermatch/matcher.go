@@ -511,6 +511,11 @@ func (s *Service) ManualLink(
 		isCCRepay, _, ccEvidence := ClassifyCreditCardRepayment(src, dst)
 		crossCurrency := !strings.EqualFold(src.AccountCurrency, dst.AccountCurrency)
 
+		// For same-currency manual transfers, fee_minor cannot exceed the outflow magnitude (FINDING-3.2-002).
+		if !crossCurrency && uint64(req.FeeMinor) > absMinorUint64(src.AccountAmountMinor) {
+			return fmt.Errorf("%w: same-currency fee_minor (%d) exceeds source outflow magnitude", ErrInvalidTransferPair, req.FeeMinor)
+		}
+
 		var amountDeltaMinor int64
 		if !crossCurrency {
 			srcAbs := absMinorUint64(src.AccountAmountMinor)

@@ -288,3 +288,37 @@ func TestStage31_AuditRegressions_PG16_FinancialLedgerReconciliation_And_Confirm
 		t.Fatalf("inconsistent post-race state: status=%q linkedCnt=%d (want rejected, 0)", finalStatus, linkedCnt)
 	}
 }
+
+// TestStage32_ObjectiveAlignmentAndManualLinkFeeBound verifies FINDING-3.2-001 and FINDING-3.2-002.
+func TestStage32_ObjectiveAlignmentAndManualLinkFeeBound(t *testing.T) {
+	// FINDING-3.2-001: Exact higher-confidence edge (conf=8500, fee=0, delta=10m) MUST beat
+	// fee-bearing lower-confidence edge (conf=8200, fee=5000, delta=1m).
+	s1 := uuid.New()
+	dExact := uuid.New()
+	dFee := uuid.New()
+	edgeExact := CandidateMatch{SourceTxID: s1, DestTxID: dExact, Tier: 2, ConfidenceBps: 8500, FeeMinor: 0, TimeDelta: 10 * time.Minute}
+	edgeFee := CandidateMatch{SourceTxID: s1, DestTxID: dFee, Tier: 2, ConfidenceBps: 8200, FeeMinor: 5000, TimeDelta: 1 * time.Minute}
+
+	got1 := selectOptimalBipartiteMatches([]CandidateMatch{edgeExact, edgeFee})
+	got2 := selectOptimalBipartiteMatches([]CandidateMatch{edgeFee, edgeExact})
+	if len(got1) != 1 || got1[0].DestTxID != dExact || len(got2) != 1 || got2[0].DestTxID != dExact {
+		t.Fatalf("FINDING-3.2-001 regression: expected exact higher-confidence edge %s, got1=%+v got2=%+v", dExact, got1, got2)
+	}
+
+	// FINDING-3.2-002: Same-currency ManualLink rejects FeeMinor exceeding source outflow magnitude.
+	ctx := context.Background()
+	appPool, _ := openTMPools(t)
+	appSvc := NewService(appPool, DefaultConfig())
+	f := setupTMFixture(t, appPool, "s32mlf")
+	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
+	txOut, _ := seedTMTx(t, appPool, f, f.accCheckA, -10000, "RUB", "posted", "transfer_out", "Out", t0, nil, nil, "")
+	txIn, _ := seedTMTx(t, appPool, f, f.accCheckB, 10000, "RUB", "posted", "transfer_in", "In", t0.Add(time.Minute), nil, nil, "")
+	if _, err := appSvc.ManualLink(ctx, f.famID, f.userID, ManualLinkRequest{
+		SourceBankTransactionID:      txOut,
+		DestinationBankTransactionID: txIn,
+		FeeMinor:                     10001,
+		Reason:                       "Exceeds outflow",
+	}); !errors.Is(err, ErrInvalidTransferPair) {
+		t.Fatalf("FINDING-3.2-002 regression: expected ErrInvalidTransferPair for FeeMinor > outflow, got %v", err)
+	}
+}
