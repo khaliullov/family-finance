@@ -302,21 +302,20 @@ func splitRawPreExpansionTokens(text string) []string {
 }
 
 // isTokenRune reports whether r is a Unicode letter (ASCII Latin, Cyrillic, Greek, CJK, Non-BMP, etc.)
-// or an ASCII digit. Callers must pass runes from CanonicalizeUnicodeForMatching so NFC/NFD and
-// Latin/Greek accents are unified.
+// or any Unicode decimal digit (category Nd: ASCII, Fullwidth, Arabic-Indic, Devanagari, Bengali, etc.).
 func isTokenRune(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
 		(r >= 0x0400 && r <= 0x04FF) ||
-		unicode.IsLetter(r)
+		unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// isAllDigits reports whether s is non-empty and consists solely of ASCII digits '0'..'9'.
+// isAllDigits reports whether s is non-empty and consists solely of Unicode decimal digits (Nd).
 func isAllDigits(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
 			return false
 		}
 	}
@@ -457,7 +456,7 @@ func extractTokenInfos(text string, filterStopWords bool) []significantTokenInfo
 		var cleaned strings.Builder
 		cleaned.Grow(len(norm))
 		for _, r := range norm {
-			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || unicode.IsLetter(r) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || unicode.IsLetter(r) || unicode.IsDigit(r) {
 				cleaned.WriteRune(r)
 			}
 		}
@@ -1292,18 +1291,77 @@ const (
 	lifecycleMinDeltaFromAuth = -48 * time.Hour
 	lifecycleMaxDeltaFromAuth = 14 * 24 * time.Hour
 
-	// Settlement amount variance bounds using pure integer basis points (10000 bps = 100%).
-	// Micro-holds below 100 minor units (< 1.00 currency unit) require exact amount match
-	// so tiny authorizations cannot be silently inflated by percentage tolerances.
-	settlementMinVarianceBaseMinor    uint64 = 100
-	settlementSameCurrencyMaxBps      uint64 = 2000    // 20% max relative delta (tips, partial capture, clearing adj)
-	settlementSameCurrencyMaxAbsMinor uint64 = 500_000 // 5,000.00 currency units absolute ceiling on unreviewed delta
-	settlementFXOnlyMaxBps            uint64 = 1500    // 15% max FX rate move when original-currency amount is exact
-	settlementFXPlusTipOpMaxBps       uint64 = 2000    // 20% max original-currency delta on cross-currency settlement
-	settlementFXPlusTipOpMaxAbsMinor  uint64 = 250_000 // 2,500.00 original-currency absolute ceiling on combined FX+tip
-	settlementFXPlusTipAccMaxBps      uint64 = 2500    // 25% max combined account-currency delta (tip + FX)
-	settlementFXRoundingFloorMinor    uint64 = 2       // 2 minor units rounding floor for tiny FX conversions
+	// Centralized, conservative settlement amount variance bounds (pure integer basis points,
+	// 10000 bps = 100%). Micro-holds below 100 minor units (< 1.00 currency unit) always require
+	// an exact amount match.
+	//
+	// Policy tiers (Stage 6B.21 / FINDING-6B20-003):
+	//   1. General same-currency retail (non-tipping or unknown MCC):
+	//      - Both op & account amount changed: <= 2% (200 bps) AND <= 5,000 minor units (50.00).
+	//        Prevents distinct retail purchases (e.g., supermarket -500 vs -590 RUB or electronics
+	//        -25,000 vs -30,000 RUB) from silently auto-merging.
+	//      - Original op amount unchanged, only account billing amount changed (network/clearing fee):
+	//        <= 6% (600 bps) AND <= 10,000 minor units (100.00).
+	//   2. Documented tipping / pre-authorization MCCs ONLY (ISO 18245 MCC 5811/5812/5813/5814/
+	//      4121/7011/7512; NEVER inferred from merchant name text):
+	//      - <= 15% (1500 bps) AND <= 150,000 minor units (1,500.00).
+	//   3. Cross-currency pure FX settlement (op currency != account currency, exact op amount):
+	//      - <= 10% (1000 bps) AND <= 250,000 minor units (2,500.00) HARD absolute cap
+	//        (with 2-minor-unit rounding floor on tiny FX amounts, capped at <= base).
+	//   4. Cross-currency combined tip + FX (op currency != account currency, op amount also changed):
+	//      - Permitted ONLY for documented tipping MCCs: op <= 15% & <= 50,000 minor units,
+	//        account <= 20% & <= 250,000 minor units. Non-tipping/unknown MCC fails closed.
+	settlementMinVarianceBaseMinor          uint64 = 100
+	settlementGeneralBothChangedMaxBps      uint64 = 200     // 2% max relative delta for non-tipping retail
+	settlementGeneralBothChangedMaxAbsMinor uint64 = 5_000   // 50.00 absolute cap for non-tipping retail
+	settlementGeneralBillingOnlyMaxBps      uint64 = 600     // 6% max billing-only clearing adjustment (exact op amount)
+	settlementGeneralBillingOnlyMaxAbsMinor uint64 = 10_000  // 100.00 absolute cap for billing-only adjustment
+	settlementTipSameCurMaxBps              uint64 = 1500    // 15% max relative delta for documented tipping MCCs
+	settlementTipSameCurMaxAbsMinor         uint64 = 150_000 // 1,500.00 absolute cap for documented tipping MCCs
+	settlementFXOnlyMaxBps                  uint64 = 1000    // 10% max pure FX rate move (exact op amount)
+	settlementFXOnlyMaxAbsMinor             uint64 = 250_000 // 2,500.00 hard absolute cap for pure FX
+	settlementFXPlusTipOpMaxBps             uint64 = 1500    // 15% max op-currency delta on tipping MCC cross-currency
+	settlementFXPlusTipOpMaxAbsMinor        uint64 = 50_000  // 500.00 op-currency absolute cap on tipping MCC cross-currency
+	settlementFXPlusTipAccMaxBps            uint64 = 2000    // 20% max account-currency delta on tipping MCC cross-currency
+	settlementFXPlusTipAccMaxAbsMinor       uint64 = 250_000 // 2,500.00 account-currency absolute cap on combined FX+tip
+	settlementFXRoundingFloorMinor          uint64 = 2       // 2 minor units rounding floor for tiny FX conversions
 )
+
+// tippingEligibleMCCs enumerates ISO 18245 merchant category codes where card-network tipping
+// or pre-authorization hold adjustments are standard banking practice. Tipping eligibility is
+// NEVER inferred from merchant names.
+var tippingEligibleMCCs = map[int]struct{}{
+	4121: {}, // Taxicabs and Limousines
+	5811: {}, // Caterers
+	5812: {}, // Eating Places, Restaurants
+	5813: {}, // Drinking Places (Alcoholic Beverages) - Bars, Taverns
+	5814: {}, // Fast Food Restaurants / Coffee Shops
+	7011: {}, // Lodging - Hotels, Motels, Resorts
+	7512: {}, // Automobile Rental Agency
+}
+
+// isTippingEligibleMCCPair reports whether the MCC evidence on the existing hold and incoming
+// row proves tipping/pre-auth eligibility without contradiction. If either side carries a
+// non-tipping MCC (e.g. 5411 supermarket, 5732 electronics) or neither side provides a valid
+// tipping MCC, returns false (fail closed to strict general bounds).
+func isTippingEligibleMCCPair(exMCC, stMCC *int) bool {
+	exValid := exMCC != nil && *exMCC > 0
+	stValid := stMCC != nil && *stMCC > 0
+	if !exValid && !stValid {
+		return false
+	}
+	if exValid {
+		if _, ok := tippingEligibleMCCs[*exMCC]; !ok {
+			return false
+		}
+	}
+	if stValid {
+		if _, ok := tippingEligibleMCCs[*stMCC]; !ok {
+			return false
+		}
+	}
+	return true
+}
 
 var errAmbiguousExternalIDMatch = errors.New("multiple existing bank transactions matched external_id")
 
@@ -1383,12 +1441,13 @@ func isWithinLifecycleTimeWindow(authTime, incomingTxTime time.Time, incomingSet
 	return true
 }
 
-// isSettlementAmountWithinBounds implements the integer-only, overflow-safe settlement amount
-// variance policy distinguishing justified clearing adjustments (tips, partial capture, FX clearing)
-// from provider external_id reuse or unrelated operations.
+// isSettlementAmountWithinBounds implements the integer-only, overflow-safe, MCC-aware
+// settlement amount variance policy distinguishing justified clearing adjustments (rounding,
+// documented tipping MCC adjustments, bounded FX clearing) from distinct purchases or reuse.
 func isSettlementAmountWithinBounds(
 	exAccountAmount, stAccountAmount int64, exAccountCur, stAccountCur string,
 	exOpAmount, stOpAmount int64, exOpCur, stOpCur string,
+	exMCC, stMCC *int,
 ) bool {
 	exAccC := strings.TrimSpace(exAccountCur)
 	stAccC := strings.TrimSpace(stAccountCur)
@@ -1419,21 +1478,31 @@ func isSettlementAmountWithinBounds(
 	diffAcc := absDiffUint64(baseAcc, absUint64(stAccountAmount))
 	baseOp := absUint64(exOpAmount)
 	diffOp := absDiffUint64(baseOp, absUint64(stOpAmount))
+	tippingEligible := isTippingEligibleMCCPair(exMCC, stMCC)
 
 	// Cross-currency FX settlement (original operation currency != account billing currency)
 	if !strings.EqualFold(exOpC, exAccC) {
 		if exOpAmount == stOpAmount {
-			// Original merchant amount is exact; only account billing amount changed due to FX clearing.
+			// Pure FX clearing: enforce BOTH relative cap (10%) AND hard absolute cap (250,000 minor units).
 			if baseAcc < settlementMinVarianceBaseMinor {
 				return diffAcc <= settlementFXRoundingFloorMinor && diffAcc <= baseAcc
 			}
+			if diffAcc > settlementFXOnlyMaxAbsMinor {
+				return false
+			}
 			return withinBasisPoints128(diffAcc, baseAcc, settlementFXOnlyMaxBps) || diffAcc <= settlementFXRoundingFloorMinor
 		}
-		// Both original currency amount (tip/partial capture) and FX account amount changed.
+		// Combined tip + FX change: strictly restricted to documented tipping MCCs.
+		if !tippingEligible {
+			return false
+		}
 		if baseOp < settlementMinVarianceBaseMinor || baseAcc < settlementMinVarianceBaseMinor {
 			return false
 		}
 		if diffOp > settlementFXPlusTipOpMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementFXPlusTipOpMaxBps) {
+			return false
+		}
+		if diffAcc > settlementFXPlusTipAccMaxAbsMinor {
 			return false
 		}
 		return withinBasisPoints128(diffAcc, baseAcc, settlementFXPlusTipAccMaxBps)
@@ -1443,10 +1512,31 @@ func isSettlementAmountWithinBounds(
 	if baseAcc < settlementMinVarianceBaseMinor || baseOp < settlementMinVarianceBaseMinor {
 		return false
 	}
-	if diffAcc > settlementSameCurrencyMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementSameCurrencyMaxBps) {
+
+	// Tier 2: Documented tipping/pre-auth MCCs only (15% relative, 150,000 minor-unit cap).
+	if tippingEligible {
+		if diffAcc > settlementTipSameCurMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementTipSameCurMaxBps) {
+			return false
+		}
+		if diffOp > settlementTipSameCurMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementTipSameCurMaxBps) {
+			return false
+		}
+		return true
+	}
+
+	// Tier 1a: Non-tipping/unknown MCC where original operation amount is exact and only billing amount shifted.
+	if exOpAmount == stOpAmount {
+		if diffAcc > settlementGeneralBillingOnlyMaxAbsMinor {
+			return false
+		}
+		return withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBillingOnlyMaxBps)
+	}
+
+	// Tier 1b: Non-tipping/unknown MCC where both amounts changed (strict 2% / 5,000 minor-unit cap).
+	if diffAcc > settlementGeneralBothChangedMaxAbsMinor || !withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBothChangedMaxBps) {
 		return false
 	}
-	if diffOp > settlementSameCurrencyMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementSameCurrencyMaxBps) {
+	if diffOp > settlementGeneralBothChangedMaxAbsMinor || !withinBasisPoints128(diffOp, baseOp, settlementGeneralBothChangedMaxBps) {
 		return false
 	}
 	return true
@@ -1507,8 +1597,11 @@ func evaluateCardMaskCompatibility(stMask, exMask *string, requireBothIfOnePrese
 // Provider identity alone MUST NEVER silently settle, cancel, or erase a distinct operation.
 type externalIDExistingTx struct {
 	id                 uuid.UUID
+	familyID           uuid.UUID
+	accountID          uuid.UUID
 	externalID         *string
 	bookingStatus      string
+	operationType      string
 	accountAmountMinor int64
 	accountCurrency    string
 	amountMinor        int64
@@ -1517,13 +1610,14 @@ type externalIDExistingTx struct {
 	transactionTime    time.Time
 	merchantName       *string
 	rawDescription     string
+	mcc                *int
 	cardMask           *string
 	hasVerifiedAlias   bool
 	hasSettledAlias    bool
 }
 
-// lookupExternalIDExistingTx retrieves the complete financial, content, merchant, card, time, and
-// lifecycle identity for an existing bank_transaction matching (familyID, accountID, extID).
+// lookupExternalIDExistingTx retrieves the complete financial, content, merchant, card, time, MCC,
+// and lifecycle identity for an existing bank_transaction matching (familyID, accountID, extID).
 // Fetches LIMIT 2 and fails closed with errAmbiguousExternalIDMatch if more than one row matches.
 func lookupExternalIDExistingTx(
 	ctx context.Context,
@@ -1532,11 +1626,11 @@ func lookupExternalIDExistingTx(
 	extID, incomingFp, incomingStatus string,
 ) (*externalIDExistingTx, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT bt.id, bt.external_id, bt.booking_status,
+		SELECT bt.id, bt.family_id, bt.account_id, bt.external_id, bt.booking_status, bt.operation_type,
 		       bt.account_amount_minor, bt.account_currency,
 		       bt.amount_minor, bt.currency,
 		       bt.fingerprint_hash,
-		       bt.transaction_time, bt.merchant_name, bt.raw_description,
+		       bt.transaction_time, bt.merchant_name, bt.raw_description, bt.mcc,
 		       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask,
 		       EXISTS (
 		           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
@@ -1570,11 +1664,11 @@ func lookupExternalIDExistingTx(
 	for rows.Next() {
 		var ex externalIDExistingTx
 		if err := rows.Scan(
-			&ex.id, &ex.externalID, &ex.bookingStatus,
+			&ex.id, &ex.familyID, &ex.accountID, &ex.externalID, &ex.bookingStatus, &ex.operationType,
 			&ex.accountAmountMinor, &ex.accountCurrency,
 			&ex.amountMinor, &ex.currency,
 			&ex.fingerprintHash,
-			&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.cardMask,
+			&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.mcc, &ex.cardMask,
 			&ex.hasVerifiedAlias, &ex.hasSettledAlias,
 		); err != nil {
 			return nil, err
@@ -1594,8 +1688,8 @@ func lookupExternalIDExistingTx(
 }
 
 // lookupExistingTxByID retrieves live identity fields for a target bank_transaction inside
-// PromoteBatch (under accounts FOR UPDATE) to independently revalidate lifecycle identity
-// immediately before settlement or cancellation.
+// UpdateStagedRow and PromoteBatch (under accounts FOR UPDATE) to independently revalidate
+// lifecycle identity and compute canonical target digests.
 func lookupExistingTxByID(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -1603,21 +1697,21 @@ func lookupExistingTxByID(
 ) (*externalIDExistingTx, error) {
 	var ex externalIDExistingTx
 	err := tx.QueryRow(ctx, `
-		SELECT bt.id, bt.external_id, bt.booking_status,
+		SELECT bt.id, bt.family_id, bt.account_id, bt.external_id, bt.booking_status, bt.operation_type,
 		       bt.account_amount_minor, bt.account_currency,
 		       bt.amount_minor, bt.currency,
 		       bt.fingerprint_hash,
-		       bt.transaction_time, bt.merchant_name, bt.raw_description,
+		       bt.transaction_time, bt.merchant_name, bt.raw_description, bt.mcc,
 		       COALESCE(bt.card_mask, c.masked_pan) AS effective_card_mask
 		FROM public.bank_transactions bt
 		LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
 		WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.id = $3
 	`, familyID, accountID, txID).Scan(
-		&ex.id, &ex.externalID, &ex.bookingStatus,
+		&ex.id, &ex.familyID, &ex.accountID, &ex.externalID, &ex.bookingStatus, &ex.operationType,
 		&ex.accountAmountMinor, &ex.accountCurrency,
 		&ex.amountMinor, &ex.currency,
 		&ex.fingerprintHash,
-		&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.cardMask,
+		&ex.transactionTime, &ex.merchantName, &ex.rawDescription, &ex.mcc, &ex.cardMask,
 	)
 	if err != nil {
 		return nil, err
@@ -1627,9 +1721,9 @@ func lookupExistingTxByID(
 
 // evaluatePendingToPostedIdentity enforces the explicit pending -> posted settlement identity policy.
 // Requires valid pending status, non-conflicting external_id, compatible currencies/sign with
-// bounded integer-only settlement variance, bounded clearing time window [-48h, +14d], compatible
-// card identity, and non-contradictory auto-settle-eligible merchant evidence (probable matches
-// require exact amount).
+// bounded integer-only MCC-aware settlement variance, bounded clearing time window [-48h, +14d],
+// compatible card identity, and non-contradictory auto-settle-eligible merchant evidence (probable
+// matches require exact amount).
 func evaluatePendingToPostedIdentity(ex *externalIDExistingTx, st *StagedBankTransaction, strictOneSidedCard bool) (bool, string) {
 	if ex == nil || st == nil {
 		return false, "missing_transaction_context"
@@ -1643,6 +1737,7 @@ func evaluatePendingToPostedIdentity(ex *externalIDExistingTx, st *StagedBankTra
 	if !isSettlementAmountWithinBounds(
 		ex.accountAmountMinor, st.AccountAmountMinor, ex.accountCurrency, st.AccountCurrency,
 		ex.amountMinor, st.AmountMinor, ex.currency, st.Currency,
+		ex.mcc, st.MCC,
 	) {
 		return false, "amount_currency_or_sign_out_of_bounds"
 	}
@@ -2262,6 +2357,7 @@ func MatchStagedRows(
 				amountInBounds := isSettlementAmountWithinBounds(
 					cAmount, st.AccountAmountMinor, st.AccountCurrency, st.AccountCurrency,
 					cOpAmount, st.AmountMinor, cCurrency, st.Currency,
+					cMCC, st.MCC,
 				)
 				candidates = append(candidates, PendingMatchCandidate{
 					ID:                   cid,

@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khaliullov/family-finance/internal/crypto"
 	"github.com/khaliullov/family-finance/internal/database"
@@ -75,84 +77,158 @@ func derefStr(s *string) string {
 	return *s
 }
 
-func formatOptTime(t *time.Time) string {
+const canonicalUTCTimeFormat = "2006-01-02T15:04:05.000000Z"
+
+func formatCanonicalUTCTime(t time.Time) string {
+	return t.UTC().Truncate(time.Microsecond).Format(canonicalUTCTimeFormat)
+}
+
+func formatCanonicalOptUTCTime(t *time.Time) string {
 	if t == nil {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return formatCanonicalUTCTime(*t)
 }
 
-// computeStagedIdentityDigest computes a deterministic SHA-256 digest over the identity-bearing
-// attributes of a staged row so PromoteBatch can detect post-review tampering or drift.
-func computeStagedIdentityDigest(row *StagedBankTransaction) string {
-	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%d|%s|%s|%s|%s",
-		strings.TrimSpace(derefStr(row.SourceExternalID)),
-		strings.TrimSpace(derefStr(row.CardMask)),
-		row.TransactionTime.UTC().Format(time.RFC3339Nano),
-		formatOptTime(row.SettledTime),
-		row.AmountMinor,
-		strings.ToUpper(strings.TrimSpace(row.Currency)),
-		row.AccountAmountMinor,
-		strings.ToUpper(strings.TrimSpace(row.AccountCurrency)),
-		strings.ToLower(strings.TrimSpace(row.BookingStatus)),
-		row.RawDescription,
-		derefStr(row.MerchantName),
-	)
-	sum := sha256.Sum256([]byte(payload))
+// lenPrefixField encodes a string with its UTF-8 byte length ("<bytes>:<val>;"),
+// matching PostgreSQL public.len_prefix_field byte-for-byte with zero delimiter ambiguity.
+func lenPrefixField(val string) string {
+	return strconv.Itoa(len(val)) + ":" + val + ";"
+}
+
+// computeStagedIdentityDigest computes a collision-free length-prefixed SHA-256 digest over all
+// identity-bearing attributes of a staged row and its batch/row revisions, matching PostgreSQL
+// public.compute_staged_identity_digest byte-for-byte.
+func computeStagedIdentityDigest(row *StagedBankTransaction, batchRevision int) string {
+	var b strings.Builder
+	b.WriteString(lenPrefixField(row.FamilyID.String()))
+	b.WriteString(lenPrefixField(row.AccountID.String()))
+	b.WriteString(lenPrefixField(row.BatchID.String()))
+	b.WriteString(lenPrefixField(row.ID.String()))
+	b.WriteString(lenPrefixField(strconv.Itoa(batchRevision)))
+	b.WriteString(lenPrefixField(strconv.Itoa(row.RowRevision)))
+	b.WriteString(lenPrefixField(strings.TrimSpace(row.OperationType)))
+	b.WriteString(lenPrefixField(strings.ToLower(strings.TrimSpace(row.BookingStatus))))
+	b.WriteString(lenPrefixField(strconv.FormatInt(row.AmountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(row.Currency))))
+	b.WriteString(lenPrefixField(strconv.FormatInt(row.AccountAmountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(row.AccountCurrency))))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(row.SourceExternalID))))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(row.CardMask))))
+	b.WriteString(lenPrefixField(formatCanonicalUTCTime(row.TransactionTime)))
+	b.WriteString(lenPrefixField(formatCanonicalOptUTCTime(row.SettledTime)))
+	b.WriteString(lenPrefixField(row.RawDescription))
+	b.WriteString(lenPrefixField(derefStr(row.MerchantName)))
+	b.WriteString(lenPrefixField(row.ImportFingerprint))
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 
-// computeExistingTxIdentityDigest computes a deterministic SHA-256 digest over the live
-// identity-bearing attributes of a target bank_transaction (excluding booking_status so
-// concurrent pending -> cancelled reconciliation can check status explicitly).
+// computeExistingTxIdentityDigest computes a collision-free length-prefixed SHA-256 digest over
+// all live identity-bearing attributes of a target bank_transaction, matching PostgreSQL
+// public.compute_existing_tx_identity_digest byte-for-byte.
 func computeExistingTxIdentityDigest(ex *externalIDExistingTx) string {
-	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%d|%s|%s|%s",
-		ex.id.String(),
-		strings.TrimSpace(derefStr(ex.externalID)),
-		strings.TrimSpace(derefStr(ex.cardMask)),
-		ex.transactionTime.UTC().Format(time.RFC3339Nano),
-		ex.amountMinor,
-		strings.ToUpper(strings.TrimSpace(ex.currency)),
-		ex.accountAmountMinor,
-		strings.ToUpper(strings.TrimSpace(ex.accountCurrency)),
-		ex.rawDescription,
-		derefStr(ex.merchantName),
-	)
-	sum := sha256.Sum256([]byte(payload))
+	var b strings.Builder
+	b.WriteString(lenPrefixField(ex.familyID.String()))
+	b.WriteString(lenPrefixField(ex.accountID.String()))
+	b.WriteString(lenPrefixField(ex.id.String()))
+	b.WriteString(lenPrefixField(strings.TrimSpace(ex.operationType)))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(ex.externalID))))
+	b.WriteString(lenPrefixField(strings.TrimSpace(derefStr(ex.cardMask))))
+	b.WriteString(lenPrefixField(formatCanonicalUTCTime(ex.transactionTime)))
+	b.WriteString(lenPrefixField(strconv.FormatInt(ex.amountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(ex.currency))))
+	b.WriteString(lenPrefixField(strconv.FormatInt(ex.accountAmountMinor, 10)))
+	b.WriteString(lenPrefixField(strings.ToUpper(strings.TrimSpace(ex.accountCurrency))))
+	b.WriteString(lenPrefixField(ex.rawDescription))
+	b.WriteString(lenPrefixField(derefStr(ex.merchantName)))
+	b.WriteString(lenPrefixField(ex.fingerprintHash))
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 
-// hasAuditedManualLifecycleOverride verifies whether a family user explicitly linked this exact
-// staged row snapshot to this exact target bank_transaction snapshot via UpdateStagedRow.
-// Any post-review mutation to either staged row or target bank_transaction invalidates the digest
-// and forces full strict promotion-time identity revalidation.
-func hasAuditedManualLifecycleOverride(
+// validateHardLifecycleInvariants enforces non-negotiable financial invariants that can NEVER be
+// bypassed, even by an explicit DB-verified manual lifecycle override.
+func validateHardLifecycleInvariants(
+	row *StagedBankTransaction,
+	effectiveOpType string,
+	ex *externalIDExistingTx,
+	action string,
+	allowAlreadyCancelled bool,
+) error {
+	if ex.familyID != row.FamilyID {
+		return errors.New("target transaction belongs to different family")
+	}
+	if ex.accountID != row.AccountID {
+		return errors.New("target transaction belongs to different account")
+	}
+	switch action {
+	case ResolutionActionApplySettlement:
+		if !strings.EqualFold(strings.TrimSpace(row.BookingStatus), "posted") {
+			return fmt.Errorf("cannot apply_settlement from staged row in booking_status %s", row.BookingStatus)
+		}
+		if ex.bookingStatus != "pending" {
+			return fmt.Errorf("target transaction %s is in status %s (expected pending)", ex.id, ex.bookingStatus)
+		}
+	case ResolutionActionReleasePending:
+		if !strings.EqualFold(strings.TrimSpace(row.BookingStatus), "cancelled") {
+			return fmt.Errorf("cannot release_pending from staged row in booking_status %s", row.BookingStatus)
+		}
+		if ex.bookingStatus != "pending" && (!allowAlreadyCancelled || ex.bookingStatus != "cancelled") {
+			return fmt.Errorf("target transaction %s is in status %s (expected pending)", ex.id, ex.bookingStatus)
+		}
+	default:
+		return fmt.Errorf("invalid lifecycle action %s", action)
+	}
+	if !strings.EqualFold(strings.TrimSpace(ex.accountCurrency), strings.TrimSpace(row.AccountCurrency)) {
+		return fmt.Errorf("target transaction currency %s does not match row currency %s", ex.accountCurrency, row.AccountCurrency)
+	}
+	if !strings.EqualFold(strings.TrimSpace(ex.currency), strings.TrimSpace(row.Currency)) {
+		return fmt.Errorf("target transaction original currency %s does not match row original currency %s", ex.currency, row.Currency)
+	}
+	if (ex.accountAmountMinor < 0 && row.AccountAmountMinor > 0) ||
+		(ex.accountAmountMinor > 0 && row.AccountAmountMinor < 0) ||
+		(ex.amountMinor < 0 && row.AmountMinor > 0) ||
+		(ex.amountMinor > 0 && row.AmountMinor < 0) {
+		return fmt.Errorf("manual override cannot flip transaction direction/sign (%d/%d vs %d/%d)",
+			ex.accountAmountMinor, ex.amountMinor, row.AccountAmountMinor, row.AmountMinor)
+	}
+	if ((ex.accountAmountMinor == 0) != (row.AccountAmountMinor == 0) ||
+		(ex.amountMinor == 0) != (row.AmountMinor == 0)) &&
+		!(effectiveOpType == "card_check" && ex.operationType == "card_check") {
+		return errors.New("manual override cannot mix zero and non-zero amounts")
+	}
+	if externalIDsConflict(row.SourceExternalID, ex.externalID) {
+		return errors.New("manual override cannot link conflicting non-empty external_ids")
+	}
+	return nil
+}
+
+// consumeDBStagedLifecycleOverride invokes the DB-enforced SECURITY DEFINER routine
+// public.consume_staged_lifecycle_override to verify and atomically consume a single-use,
+// revision-bound, digest-bound manual override from public.staged_lifecycle_overrides.
+func consumeDBStagedLifecycleOverride(
 	ctx context.Context,
 	tx pgx.Tx,
-	familyID uuid.UUID,
+	familyID, accountID, batchID uuid.UUID,
 	row *StagedBankTransaction,
+	batchRevision int,
 	ex *externalIDExistingTx,
 	action string,
 ) (bool, error) {
-	var exists bool
+	expectedStagedDigest := computeStagedIdentityDigest(row, batchRevision)
+	expectedTargetDigest := computeExistingTxIdentityDigest(ex)
+	var consumed bool
 	err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM public.audit_logs
-			WHERE family_id = $1
-			  AND entity_type = 'staged_bank_transaction'
-			  AND entity_id = $2
-			  AND action = 'staged_row_updated'
-			  AND new_values->>'resolution_action' = $3
-			  AND new_values->>'matched_existing_tx_id' = $4
-			  AND new_values->>'staged_identity_digest' = $5
-			  AND new_values->>'target_identity_digest' = $6
-		)
-	`, familyID, row.ID, action, ex.id.String(), computeStagedIdentityDigest(row), computeExistingTxIdentityDigest(ex)).Scan(&exists)
+		SELECT public.consume_staged_lifecycle_override($1, $2, $3, $4, $5, $6, $7, $8)
+	`,
+		familyID, accountID, batchID, row.ID, ex.id, action,
+		expectedStagedDigest, expectedTargetDigest,
+	).Scan(&consumed)
 	if err != nil {
 		return false, err
 	}
-	return exists, nil
+	return consumed, nil
 }
 
 // UploadAndStage validates the uploaded document, encrypts and stores it, executes format parsing,
@@ -572,11 +648,12 @@ func (s *Service) UpdateStagedRow(
 	err := database.WithFamilyUserTx(ctx, s.pool, familyID, userID, func(tx pgx.Tx) error {
 		// 1. Lock batch FOR UPDATE
 		var batchStatus string
+		var batchRevision int
 		err := tx.QueryRow(ctx, `
-			SELECT status FROM public.statement_import_batches
+			SELECT status, batch_revision FROM public.statement_import_batches
 			WHERE family_id = $1 AND id = $2
 			FOR UPDATE
-		`, familyID, batchID).Scan(&batchStatus)
+		`, familyID, batchID).Scan(&batchStatus, &batchRevision)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrBatchNotFound
@@ -585,6 +662,9 @@ func (s *Service) UpdateStagedRow(
 		}
 		if batchStatus == BatchStatusCommitted {
 			return ErrBatchAlreadyCommitted
+		}
+		if batchStatus == BatchStatusCancelled || batchStatus == BatchStatusPromoting {
+			return fmt.Errorf("%w: cannot update staged row on batch in status %s", ErrInvalidBatchState, batchStatus)
 		}
 
 		// 2. Retrieve staged row
@@ -596,17 +676,22 @@ func (s *Service) UpdateStagedRow(
 			return ErrStagedTransactionNotFound
 		}
 
-		// 3. Validation: Cancelled rows can NEVER have resolution_action = 'commit'
-		if row.BookingStatus == "cancelled" {
-			if req.ResolutionAction != nil && *req.ResolutionAction == ResolutionActionCommit {
+		// 3. Validate resolution action & cancelled commit prohibition
+		if req.ResolutionAction != nil {
+			if err := validateResolutionAction(*req.ResolutionAction); err != nil {
+				return err
+			}
+			if row.BookingStatus == "cancelled" && *req.ResolutionAction == ResolutionActionCommit {
 				return ErrCannotCommitCancelled
 			}
 		}
 
 		// 4. Validate operation_type if supplied
+		effectiveOpType := row.OperationType
 		if req.OperationType != nil {
 			switch *req.OperationType {
 			case "purchase", "refund", "transfer_out", "transfer_in", "atm_cash", "fee", "card_check":
+				effectiveOpType = *req.OperationType
 			default:
 				return fmt.Errorf("invalid operation_type: %s", *req.OperationType)
 			}
@@ -629,104 +714,132 @@ func (s *Service) UpdateStagedRow(
 			}
 		}
 
-		// 6. Validate matched_existing_tx_id if supplied
-		if req.MatchedExistingTxID != nil {
-			var existingBookingStatus string
-			var existingAccID uuid.UUID
-			var existingAccCur string
-			err = tx.QueryRow(ctx, `
-				SELECT booking_status, account_id, account_currency
-				FROM public.bank_transactions
-				WHERE family_id = $1 AND id = $2
-			`, familyID, *req.MatchedExistingTxID).Scan(&existingBookingStatus, &existingAccID, &existingAccCur)
-			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return fmt.Errorf("target settlement transaction not found")
-				}
-				return fmt.Errorf("failed to query target transaction: %w", err)
-			}
-			if existingAccID != row.AccountID {
-				return fmt.Errorf("target transaction belongs to different account")
-			}
-			if existingBookingStatus != "pending" {
-				return fmt.Errorf("target transaction is in status %s, expected pending", existingBookingStatus)
-			}
-			if existingAccCur != row.AccountCurrency {
-				return fmt.Errorf("target transaction currency %s does not match row currency %s", existingAccCur, row.AccountCurrency)
-			}
-		}
-
-		// 7. Validate settlement or cancellation action requires target ID
+		// 6. Determine effective resolution action & target ID
+		effectiveAction := row.ResolutionAction
 		if req.ResolutionAction != nil {
-			switch *req.ResolutionAction {
-			case ResolutionActionApplySettlement, ResolutionActionReleasePending:
-				if row.MatchedExistingTxID == nil && req.MatchedExistingTxID == nil {
-					return fmt.Errorf("cannot set resolution action %s: missing matched existing transaction ID", *req.ResolutionAction)
-				}
-			}
+			effectiveAction = *req.ResolutionAction
 		}
-
-		// 8. Prevent intra-batch duplicate settlement target assignment
 		targetTxID := req.MatchedExistingTxID
 		if targetTxID == nil {
 			targetTxID = row.MatchedExistingTxID
 		}
-		targetAction := req.ResolutionAction
-		if targetAction == nil {
-			targetAction = &row.ResolutionAction
+
+		isLifecycleAction := effectiveAction == ResolutionActionApplySettlement || effectiveAction == ResolutionActionReleasePending
+		isExplicitLifecycleOverride := isLifecycleAction && (req.MatchedExistingTxID != nil || req.ResolutionAction != nil)
+
+		// 7. Validate settlement or cancellation target and hard financial invariants
+		if isLifecycleAction && targetTxID == nil {
+			return fmt.Errorf("cannot set resolution action %s: missing matched existing transaction ID", effectiveAction)
 		}
-		if targetTxID != nil && targetAction != nil && (*targetAction == ResolutionActionApplySettlement || *targetAction == ResolutionActionReleasePending) {
-			var countConflict int
-			err = tx.QueryRow(ctx, `
-				SELECT count(*)
-				FROM public.staged_bank_transactions
-				WHERE family_id = $1 AND batch_id = $2 AND id != $3
-				  AND matched_existing_tx_id = $4
-				  AND resolution_action IN ('apply_settlement', 'release_pending')
-			`, familyID, batchID, rowID, *targetTxID).Scan(&countConflict)
-			if err != nil {
-				return fmt.Errorf("failed to check intra-batch duplicate settlement target: %w", err)
+
+		var targetEx *externalIDExistingTx
+		if isExplicitLifecycleOverride || req.MatchedExistingTxID != nil {
+			lookupID := targetTxID
+			if req.MatchedExistingTxID != nil {
+				lookupID = req.MatchedExistingTxID
 			}
-			if countConflict > 0 {
-				return ErrDuplicateSettlementTarget
+			if lookupID != nil {
+				var lookupErr error
+				targetEx, lookupErr = lookupExistingTxByID(ctx, tx, familyID, row.AccountID, *lookupID)
+				if lookupErr != nil {
+					if errors.Is(lookupErr, pgx.ErrNoRows) {
+						return fmt.Errorf("target settlement transaction not found or belongs to different account")
+					}
+					return fmt.Errorf("failed to query target transaction: %w", lookupErr)
+				}
+				if isLifecycleAction {
+					if err := validateHardLifecycleInvariants(row, effectiveOpType, targetEx, effectiveAction, false); err != nil {
+						return err
+					}
+				} else if targetEx.bookingStatus != "pending" {
+					return fmt.Errorf("target transaction is in status %s, expected pending", targetEx.bookingStatus)
+				}
 			}
 		}
 
-		// 9. Enforce canonical parent->child lock order (statement_import_batches ROW EXCLUSIVE before
-		//    staged_bank_transactions ROW EXCLUSIVE) and increment batch revision / revoke prior approval
-		//    FIRST so trg_record_staged_cancellation_decision observes the post-mutation batch_revision,
-		//    approved_batch_revision, and batch_status atomically within this transaction.
-		_, err = s.repo.IncrementBatchRevision(ctx, tx, familyID, batchID)
+		// 8. Explicit manual lifecycle override path: delegate atomically to DB-enforced
+		//    SECURITY DEFINER public.record_staged_lifecycle_override (never trusting audit_logs).
+		if isExplicitLifecycleOverride {
+			reason := "explicit_user_staged_row_link"
+			if req.OverrideReason != nil {
+				trimmed := strings.TrimSpace(*req.OverrideReason)
+				if trimmed == "" {
+					return errors.New("manual lifecycle override reason cannot be empty")
+				}
+				reason = trimmed
+			}
+
+			postUpdateRow := *row
+			postUpdateRow.OperationType = effectiveOpType
+			postUpdateRow.RowRevision = row.RowRevision + 1
+			expectedStagedDigest := computeStagedIdentityDigest(&postUpdateRow, batchRevision+1)
+			expectedTargetDigest := computeExistingTxIdentityDigest(targetEx)
+
+			var overrideID uuid.UUID
+			err = tx.QueryRow(ctx, `
+				SELECT public.record_staged_lifecycle_override(
+					$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+				)
+			`,
+				familyID, userID, batchID, rowID, *targetTxID,
+				effectiveAction, req.CategoryID, req.OperationType, reason,
+				expectedStagedDigest, expectedTargetDigest,
+			).Scan(&overrideID)
+			if err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+					return ErrDuplicateSettlementTarget
+				}
+				return fmt.Errorf("failed to record manual lifecycle override: %w", err)
+			}
+			return nil
+		}
+
+		// 9. Non-override update path: enforce canonical parent->child lock order and increment
+		//    batch revision / revoke prior approval FIRST so trg_record_staged_cancellation_decision
+		//    observes the post-mutation batch_revision, approved_batch_revision, and batch_status.
+		newBatchRev, err := s.repo.IncrementBatchRevision(ctx, tx, familyID, batchID)
 		if err != nil {
 			return err
 		}
 
-		// 10. Update staged row
+		// 10. Update staged row (clears matched_existing_tx_id when leaving lifecycle actions,
+		//     increments row_revision via trigger, and permanently revokes any prior active override)
 		err = s.repo.UpdateStagedRow(ctx, tx, familyID, rowID, req.CategoryID, req.OperationType, req.ResolutionAction, req.MatchedExistingTxID)
 		if err != nil {
 			return err
 		}
 
-		// 11. Audit log (binding manual lifecycle links to exact staged & target snapshots)
-		newAuditValues := map[string]any{
-			"category_id":            req.CategoryID,
-			"operation_type":         req.OperationType,
-			"resolution_action":      req.ResolutionAction,
-			"matched_existing_tx_id": targetTxID,
-			"staged_identity_digest": computeStagedIdentityDigest(row),
+		// 11. Audit log (always record effective non-null resolution_action and updated revisions)
+		effectiveCatID := row.CategoryID
+		if req.CategoryID != nil {
+			effectiveCatID = req.CategoryID
 		}
-		if targetTxID != nil && targetAction != nil && (*targetAction == ResolutionActionApplySettlement || *targetAction == ResolutionActionReleasePending) {
-			if targetEx, lookupErr := lookupExistingTxByID(ctx, tx, familyID, row.AccountID, *targetTxID); lookupErr == nil {
-				newAuditValues["target_identity_digest"] = computeExistingTxIdentityDigest(targetEx)
-			} else if !errors.Is(lookupErr, pgx.ErrNoRows) {
-				return fmt.Errorf("failed to snapshot target transaction identity for audit: %w", lookupErr)
-			}
+		effectiveMatchedID := targetTxID
+		if req.MatchedExistingTxID == nil && req.ResolutionAction != nil &&
+			*req.ResolutionAction != ResolutionActionApplySettlement && *req.ResolutionAction != ResolutionActionReleasePending &&
+			(row.ResolutionAction == ResolutionActionApplySettlement || row.ResolutionAction == ResolutionActionReleasePending) {
+			effectiveMatchedID = nil
+		}
+		postRow := *row
+		postRow.OperationType = effectiveOpType
+		postRow.RowRevision = row.RowRevision + 1
+
+		newAuditValues := map[string]any{
+			"category_id":            effectiveCatID,
+			"operation_type":         effectiveOpType,
+			"resolution_action":      effectiveAction,
+			"matched_existing_tx_id": effectiveMatchedID,
+			"batch_revision":         newBatchRev,
+			"row_revision":           postRow.RowRevision,
+			"staged_identity_digest": computeStagedIdentityDigest(&postRow, newBatchRev),
 		}
 		if err := recordAuditEvent(ctx, tx, familyID, &userID, "staged_bank_transaction", rowID, "staged_row_updated", map[string]any{
 			"category_id":            row.CategoryID,
 			"operation_type":         row.OperationType,
 			"resolution_action":      row.ResolutionAction,
 			"matched_existing_tx_id": row.MatchedExistingTxID,
+			"row_revision":           row.RowRevision,
 		}, newAuditValues); err != nil {
 			return fmt.Errorf("failed to record staged row update audit event: %w", err)
 		}
@@ -1478,16 +1591,10 @@ func (s *Service) PromoteBatch(
 					}
 					return fmt.Errorf("failed to revalidate settlement target for row %d: %w", row.RowIndex, err)
 				}
-				if targetEx.bookingStatus != "pending" {
-					return fmt.Errorf("%w: target transaction %s is in status %s (expected pending) for row %d", ErrUnresolvedStagedRows, targetEx.id, targetEx.bookingStatus, row.RowIndex)
+				if err := validateHardLifecycleInvariants(&row, row.OperationType, targetEx, ResolutionActionApplySettlement, false); err != nil {
+					return fmt.Errorf("%w: promotion-time settlement invariant conflict for row %d against target %s (%v)", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id, err)
 				}
-				if externalIDsConflict(row.SourceExternalID, targetEx.externalID) ||
-					!strings.EqualFold(strings.TrimSpace(targetEx.accountCurrency), strings.TrimSpace(row.AccountCurrency)) ||
-					(targetEx.accountAmountMinor < 0 && row.AccountAmountMinor > 0) ||
-					(targetEx.accountAmountMinor > 0 && row.AccountAmountMinor < 0) {
-					return fmt.Errorf("%w: promotion-time settlement invariant conflict for row %d against target %s", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id)
-				}
-				manualOverride, err := hasAuditedManualLifecycleOverride(ctx, tx, familyID, &row, targetEx, ResolutionActionApplySettlement)
+				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, batchRevision, targetEx, ResolutionActionApplySettlement)
 				if err != nil {
 					return fmt.Errorf("failed to verify manual settlement override for row %d: %w", row.RowIndex, err)
 				}
@@ -1536,16 +1643,10 @@ func (s *Service) PromoteBatch(
 					}
 					return fmt.Errorf("failed to revalidate cancellation target for row %d: %w", row.RowIndex, err)
 				}
-				if targetEx.bookingStatus != "pending" && targetEx.bookingStatus != "cancelled" {
-					return fmt.Errorf("%w: target transaction %s is in status %s (expected pending or cancelled) for row %d", ErrUnresolvedStagedRows, targetEx.id, targetEx.bookingStatus, row.RowIndex)
+				if err := validateHardLifecycleInvariants(&row, row.OperationType, targetEx, ResolutionActionReleasePending, true); err != nil {
+					return fmt.Errorf("%w: promotion-time cancellation invariant conflict for row %d against target %s (%v)", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id, err)
 				}
-				if externalIDsConflict(row.SourceExternalID, targetEx.externalID) ||
-					!strings.EqualFold(strings.TrimSpace(targetEx.accountCurrency), strings.TrimSpace(row.AccountCurrency)) ||
-					(targetEx.accountAmountMinor < 0 && row.AccountAmountMinor > 0) ||
-					(targetEx.accountAmountMinor > 0 && row.AccountAmountMinor < 0) {
-					return fmt.Errorf("%w: promotion-time cancellation invariant conflict for row %d against target %s", ErrUnresolvedStagedRows, row.RowIndex, targetEx.id)
-				}
-				manualOverride, err := hasAuditedManualLifecycleOverride(ctx, tx, familyID, &row, targetEx, ResolutionActionReleasePending)
+				manualOverride, err := consumeDBStagedLifecycleOverride(ctx, tx, familyID, accountID, batchID, &row, batchRevision, targetEx, ResolutionActionReleasePending)
 				if err != nil {
 					return fmt.Errorf("failed to verify manual cancellation override for row %d: %w", row.RowIndex, err)
 				}

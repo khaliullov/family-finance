@@ -56,6 +56,7 @@ func TestStage6B19_Finding001_SafePendingLifecycleMatching(t *testing.T) {
 		merchant  *string
 		rawDesc   string
 		cardMask  *string
+		mcc       *int
 	}
 
 	seedPending := func(t *testing.T, familyID, userID, accountID uuid.UUID, s pendingSeed) uuid.UUID {
@@ -70,11 +71,11 @@ func TestStage6B19_Finding001_SafePendingLifecycleMatching(t *testing.T) {
 				INSERT INTO public.bank_transactions (
 					id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence,
 					amount_minor, currency, account_amount_minor, account_currency,
-					booking_status, operation_type, transaction_time, merchant_name, raw_description, card_mask
-				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending','purchase',$11,$12,$13,$14)
+					booking_status, operation_type, transaction_time, merchant_name, raw_description, card_mask, mcc
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending','purchase',$11,$12,$13,$14,$15)
 			`, id, familyID, accountID, s.extID, fp, maxSeq+1,
 				s.opAmount, s.opCur, s.accAmount, s.accCur,
-				s.txTime, s.merchant, s.rawDesc, s.cardMask); err != nil {
+				s.txTime, s.merchant, s.rawDesc, s.cardMask, s.mcc); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `
@@ -146,18 +147,19 @@ func TestStage6B19_Finding001_SafePendingLifecycleMatching(t *testing.T) {
 
 	// 1. Same external ID, same merchant, legitimate settlement (exact, bounded tip, cross-currency FX)
 	t.Run("01_SameExtID_SameMerchant_LegitimateSettlement", func(t *testing.T) {
-		// 1a. Exact same-currency settlement
+		// 1a. Legitimate same-currency tip settlement under documented cafe MCC (5814)
 		fam, usr, acc := setupStatementTenantFixture(t)
 		ext := "EXT-6B19-LEGIT-1-" + uuid.NewString()[:8]
+		cafeMCC := 5814
 		txID := seedPending(t, fam, usr, acc, pendingSeed{
 			extID: &ext, opAmount: -4500, opCur: "RUB", accAmount: -4500, accCur: "RUB",
-			txTime: jan1, merchant: sptr("Starbucks Coffee"), rawDesc: "STARBUCKS COFFEE MOSCOW", cardMask: sptr("*1234"),
+			txTime: jan1, merchant: sptr("Starbucks Coffee"), rawDesc: "STARBUCKS COFFEE MOSCOW", cardMask: sptr("*1234"), mcc: &cafeMCC,
 		})
 		b, prev := stageBatch(t, fam, usr, acc, []StagedRowDTO{{
 			RowIndex: 1, SourceExternalID: &ext, TransactionTime: jan1, SettledTime: &jan3,
 			AmountMinor: -4750, Currency: "RUB", AccountAmountMinor: -4750, AccountCurrency: "RUB",
 			OperationType: "purchase", BookingStatus: "posted",
-			MerchantName: sptr("Starbucks Coffee"), RawDescription: "STARBUCKS COFFEE MOSCOW", CardMask: sptr("****1234"),
+			MerchantName: sptr("Starbucks Coffee"), RawDescription: "STARBUCKS COFFEE MOSCOW", CardMask: sptr("****1234"), MCC: &cafeMCC,
 		}})
 		if prev.Rows[0].DuplicateStatus != DuplicateStatusSettlementUpdate || prev.Rows[0].ResolutionAction != ResolutionActionApplySettlement ||
 			prev.Rows[0].MatchedExistingTxID == nil || *prev.Rows[0].MatchedExistingTxID != txID {
@@ -321,19 +323,19 @@ func TestStage6B19_Finding001_SafePendingLifecycleMatching(t *testing.T) {
 		assertPendingUntouched(t, fam, txID, -500, "STARBUCKS COFFEE MOSCOW")
 
 		// Overflow & micro-hold unit boundary checks (pure integer arithmetic)
-		if isSettlementAmountWithinBounds(-50, -55, "RUB", "RUB", -50, -55, "RUB", "RUB") {
+		if isSettlementAmountWithinBounds(-50, -55, "RUB", "RUB", -50, -55, "RUB", "RUB", nil, nil) {
 			t.Errorf("micro-hold (<100 minor units) must require exact match")
 		}
-		if isSettlementAmountWithinBounds(-10000, -12500, "RUB", "RUB", -10000, -12500, "RUB", "RUB") {
+		if isSettlementAmountWithinBounds(-10000, -12500, "RUB", "RUB", -10000, -12500, "RUB", "RUB", nil, nil) {
 			t.Errorf("25%% same-currency delta must fail closed (>20%%)")
 		}
-		if isSettlementAmountWithinBounds(-10000000, -10600000, "RUB", "RUB", -10000000, -10600000, "RUB", "RUB") {
+		if isSettlementAmountWithinBounds(-10000000, -10600000, "RUB", "RUB", -10000000, -10600000, "RUB", "RUB", nil, nil) {
 			t.Errorf("600,000 minor-unit same-currency delta must fail closed (>500,000 ceiling)")
 		}
-		if isSettlementAmountWithinBounds(math.MinInt64, -100, "RUB", "RUB", math.MinInt64, -100, "RUB", "RUB") {
+		if isSettlementAmountWithinBounds(math.MinInt64, -100, "RUB", "RUB", math.MinInt64, -100, "RUB", "RUB", nil, nil) {
 			t.Errorf("math.MinInt64 -> -100 must fail closed without overflow")
 		}
-		if !isSettlementAmountWithinBounds(math.MinInt64, math.MinInt64, "RUB", "RUB", math.MinInt64, math.MinInt64, "RUB", "RUB") {
+		if !isSettlementAmountWithinBounds(math.MinInt64, math.MinInt64, "RUB", "RUB", math.MinInt64, math.MinInt64, "RUB", "RUB", nil, nil) {
 			t.Errorf("exact math.MinInt64 match must succeed without overflow")
 		}
 	})

@@ -151,6 +151,7 @@ type StagedBankTransaction struct {
 	DuplicateStatus     string     `json:"duplicate_status"`
 	MatchedExistingTxID *uuid.UUID `json:"matched_existing_tx_id,omitempty"`
 	ResolutionAction    string     `json:"resolution_action"`
+	RowRevision         int        `json:"row_revision"`
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
@@ -289,6 +290,7 @@ type UpdateStagedRowRequest struct {
 	OperationType       *string    `json:"operation_type,omitempty"`
 	ResolutionAction    *string    `json:"resolution_action,omitempty"`
 	MatchedExistingTxID *uuid.UUID `json:"matched_existing_tx_id,omitempty"`
+	OverrideReason      *string    `json:"override_reason,omitempty"`
 }
 
 // ApproveBatchRequest specifies approval options.

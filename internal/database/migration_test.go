@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 23 || dirty {
-		t.Fatalf("expected version 23 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 24 || dirty {
+		t.Fatalf("expected version 24 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -157,7 +157,7 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 		"audit_logs", "worker_jobs", "user_sessions", "reconciliation_discrepancies",
 		"bank_auth_attempts", "bank_validation_reports", "bank_initial_import_approvals",
 		"statement_documents", "statement_import_batches", "staged_bank_transactions", "statement_reconciliation_overrides",
-		"bank_transaction_fingerprint_aliases",
+		"bank_transaction_fingerprint_aliases", "staged_lifecycle_overrides",
 	}
 	for _, tbl := range expectedTables {
 		var count int
@@ -235,8 +235,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 23 || dirty {
-		t.Fatalf("expected version 23 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 24 || dirty {
+		t.Fatalf("expected version 24 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -4021,5 +4021,273 @@ func TestMigration000023_AtomicAccountLockedLifecycle(t *testing.T) {
 	ver, dirty, err := m.Version()
 	if err != nil || ver != 23 || dirty {
 		t.Fatalf("expected clean version 23 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
+	}
+}
+
+func TestMigration000024_UnforgeableManualLifecycleOverrides(t *testing.T) {
+	ctx := context.Background()
+	dbURL := getTestDatabaseURL()
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to get migrations directory: %v", err)
+	}
+	m, err := migrate.New("file://"+migrationsDir, dbURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	// Start cleanly at v23 with pre-existing data (including historical audit_logs)
+	_ = m.Down()
+	if err := m.Migrate(23); err != nil {
+		t.Fatalf("Migrate(23) failed: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, getPGConnString())
+	if err != nil {
+		t.Fatalf("connect admin failed: %v", err)
+	}
+	defer pool.Close()
+
+	appPool, err := pgxpool.New(ctx, getAppConnString())
+	if err != nil {
+		t.Fatalf("connect family_app failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, getWorkerConnString())
+	if err != nil {
+		t.Fatalf("connect family_worker failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	// Seed pre-v24 staged row + historical audit_logs row for two families
+	famA := "22222222-2222-2222-2222-222222222401"
+	usrA := "11111111-1111-1111-1111-111111111401"
+	accA := "33333333-3333-3333-3333-333333333401"
+	docA := "55555555-5555-5555-5555-555555555401"
+	batA := "66666666-6666-6666-6666-666666666401"
+	rowA := "77777777-7777-7777-7777-777777777401"
+	txA := "44444444-4444-4444-4444-444444444401"
+
+	famB := "22222222-2222-2222-2222-222222222402"
+	usrB := "11111111-1111-1111-1111-111111111402"
+
+	txSeed, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("seed begin failed: %v", err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO public.users (id, email, password_hash, first_name, last_name, is_active) VALUES ('` + usrA + `', 'm24a@example.com', 'hash', 'M', '24A', TRUE)`,
+		`INSERT INTO public.families (id, name, default_currency) VALUES ('` + famA + `', 'M24 Family A', 'RUB')`,
+		`INSERT INTO public.family_members (id, family_id, user_id, role) VALUES (gen_random_uuid(), '` + famA + `', '` + usrA + `', 'owner')`,
+		`INSERT INTO public.users (id, email, password_hash, first_name, last_name, is_active) VALUES ('` + usrB + `', 'm24b@example.com', 'hash', 'M', '24B', TRUE)`,
+		`INSERT INTO public.families (id, name, default_currency) VALUES ('` + famB + `', 'M24 Family B', 'RUB')`,
+		`INSERT INTO public.family_members (id, family_id, user_id, role) VALUES (gen_random_uuid(), '` + famB + `', '` + usrB + `', 'owner')`,
+		`INSERT INTO public.accounts (id, family_id, owner_user_id, name, type, currency) VALUES ('` + accA + `', '` + famA + `', '` + usrA + `', 'Main', 'checking', 'RUB')`,
+		`INSERT INTO public.bank_transactions (id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, transaction_time, raw_description) VALUES ('` + txA + `', '` + famA + `', '` + accA + `', 'EXT-M24-P', repeat('a', 64), 1, -10000, 'RUB', -10000, 'RUB', 'pending', 'purchase', NOW(), 'M24 HOLD')`,
+		`INSERT INTO public.accounting_entries (id, family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, beneficiary_type, entry_time, is_split, is_manual) VALUES (gen_random_uuid(), '` + famA + `', '` + txA + `', '` + accA + `', -10000, 'RUB', 'expense', '` + usrA + `', 'household', NOW(), FALSE, FALSE)`,
+		`INSERT INTO public.statement_documents (id, family_id, uploaded_by_user_id, original_filename, file_size_bytes, content_hash, mime_type, encrypted_content) VALUES ('` + docA + `', '` + famA + `', '` + usrA + `', 'm24.csv', 10, repeat('c', 64), 'text/csv', 'enc')`,
+		`INSERT INTO public.statement_import_batches (id, family_id, account_id, document_id, source_format, parser_version, status, reconciliation_status, batch_revision) VALUES ('` + batA + `', '` + famA + `', '` + accA + `', '` + docA + `', 'tbank_csv_v1', '1.0', 'staged', 'reconciled', 1)`,
+		`INSERT INTO public.staged_bank_transactions (id, family_id, batch_id, account_id, row_index, transaction_time, amount_minor, currency, account_amount_minor, account_currency, booking_status, operation_type, raw_description, import_fingerprint, duplicate_status, resolution_action) VALUES ('` + rowA + `', '` + famA + `', '` + batA + `', '` + accA + `', 1, NOW(), -10000, 'RUB', -10000, 'RUB', 'posted', 'purchase', 'M24 HOLD', repeat('d', 64), 'potential_duplicate', 'pending')`,
+		`INSERT INTO public.audit_logs (id, family_id, user_id, entity_type, entity_id, action, new_values) VALUES (gen_random_uuid(), '` + famA + `', '` + usrA + `', 'staged_bank_transaction', '` + rowA + `', 'staged_row_updated', jsonb_build_object('resolution_action', 'apply_settlement', 'matched_existing_tx_id', '` + txA + `'))`,
+	} {
+		if _, err := txSeed.Exec(ctx, stmt); err != nil {
+			_ = txSeed.Rollback(ctx)
+			t.Fatalf("seed stmt failed: %v", err)
+		}
+	}
+	if err := txSeed.Commit(ctx); err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+
+	// 1. Upgrade 23 -> 24 with pre-existing data
+	if err := m.Migrate(24); err != nil {
+		t.Fatalf("Migrate(24) failed: %v", err)
+	}
+
+	// Pre-existing staged row must default to row_revision=1 and historical audit_logs MUST NOT be migrated
+	var preRowRev, overrideCount int
+	if err := pool.QueryRow(ctx, `SELECT row_revision FROM public.staged_bank_transactions WHERE id = $1`, rowA).Scan(&preRowRev); err != nil || preRowRev != 1 {
+		t.Fatalf("expected pre-existing staged row to have row_revision=1, got %d err=%v", preRowRev, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM public.staged_lifecycle_overrides`).Scan(&overrideCount); err != nil || overrideCount != 0 {
+		t.Fatalf("historical audit_logs MUST NOT be migrated into staged_lifecycle_overrides, got count=%d err=%v", overrideCount, err)
+	}
+
+	// 2. Verify table ownership, RLS + FORCE RLS, and strict grants
+	var tblOwner string
+	var rlsEnabled, forceRLS bool
+	if err := pool.QueryRow(ctx, `
+		SELECT pg_get_userbyid(c.relowner), c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'staged_lifecycle_overrides'
+	`).Scan(&tblOwner, &rlsEnabled, &forceRLS); err != nil {
+		t.Fatalf("inspect staged_lifecycle_overrides failed: %v", err)
+	}
+	if tblOwner != "family_admin" || !rlsEnabled || !forceRLS {
+		t.Fatalf("invalid table metadata: owner=%s rls=%v forceRLS=%v", tblOwner, rlsEnabled, forceRLS)
+	}
+
+	for _, check := range []struct {
+		role string
+		priv string
+		want bool
+	}{
+		{"public", "SELECT", false},
+		{"public", "INSERT", false},
+		{"public", "UPDATE", false},
+		{"public", "DELETE", false},
+		{"family_app", "SELECT", true},
+		{"family_app", "INSERT", false},
+		{"family_app", "UPDATE", false},
+		{"family_app", "DELETE", false},
+		{"family_worker", "SELECT", false},
+		{"family_worker", "INSERT", false},
+		{"family_worker", "UPDATE", false},
+		{"family_worker", "DELETE", false},
+	} {
+		var hasPriv bool
+		if err := pool.QueryRow(ctx, `SELECT has_table_privilege($1, 'public.staged_lifecycle_overrides', $2)`, check.role, check.priv).Scan(&hasPriv); err != nil {
+			t.Fatalf("privilege check %s/%s failed: %v", check.role, check.priv, err)
+		}
+		if hasPriv != check.want {
+			t.Fatalf("privilege mismatch for %s %s on staged_lifecycle_overrides: got %v want %v", check.role, check.priv, hasPriv, check.want)
+		}
+	}
+
+	// 3. Verify SECURITY DEFINER routines: owner=family_admin, secdef=true, pinned search_path,
+	//    PUBLIC=false, family_worker=false, family_app=true
+	for _, sig := range []string{
+		"public.record_staged_lifecycle_override(uuid,uuid,uuid,uuid,uuid,character varying,uuid,character varying,text,character varying,character varying)",
+		"public.consume_staged_lifecycle_override(uuid,uuid,uuid,uuid,uuid,character varying,character varying,character varying)",
+	} {
+		var owner string
+		var secdef, pubExec, appExec, workerExec bool
+		var proconfig []string
+		if err := pool.QueryRow(ctx, `
+			SELECT pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig,
+			       has_function_privilege('public', p.oid, 'EXECUTE'),
+			       has_function_privilege('family_app', p.oid, 'EXECUTE'),
+			       has_function_privilege('family_worker', p.oid, 'EXECUTE')
+			FROM pg_proc p
+			WHERE p.oid = $1::regprocedure
+		`, sig).Scan(&owner, &secdef, &proconfig, &pubExec, &appExec, &workerExec); err != nil {
+			t.Fatalf("inspect %s failed: %v", sig, err)
+		}
+		if owner != "family_admin" || !secdef || pubExec || !appExec || workerExec || len(proconfig) != 1 || proconfig[0] != "search_path=pg_catalog, public, pg_temp" {
+			t.Fatalf("invalid catalog metadata for %s: owner=%s secdef=%v pub=%v app=%v worker=%v proconfig=%v",
+				sig, owner, secdef, pubExec, appExec, workerExec, proconfig)
+		}
+	}
+
+	// Verify ZERO Migration 000024 functions (including triggers & digest helpers) grant EXECUTE to PUBLIC
+	var pubExecCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public'
+		  AND p.proname IN (
+		      'record_staged_lifecycle_override',
+		      'consume_staged_lifecycle_override',
+		      'compute_staged_identity_digest',
+		      'compute_existing_tx_identity_digest',
+		      'len_prefix_field',
+		      'trg_staged_row_revision_guard',
+		      'trg_invalidate_staged_lifecycle_override'
+		  )
+		  AND (pg_get_userbyid(p.proowner) <> 'family_admin' OR has_function_privilege('public', p.oid, 'EXECUTE'))
+	`).Scan(&pubExecCount); err != nil || pubExecCount != 0 {
+		t.Fatalf("expected 0 Migration 000024 functions with non-family_admin owner or PUBLIC EXECUTE, got %d (err=%v)", pubExecCount, err)
+	}
+
+	// 4. Verify runtime role DML denial & worker execute denial
+	for _, tc := range []struct {
+		name string
+		p    *pgxpool.Pool
+		sql  string
+	}{
+		{"app_direct_insert", appPool, `INSERT INTO public.staged_lifecycle_overrides (family_id, account_id, batch_id, staged_row_id, target_tx_id, resolution_action, operation_type, batch_revision, staged_row_revision, staged_identity_digest, target_identity_digest, actor_user_id, reason) VALUES ('` + famA + `','` + accA + `','` + batA + `','` + rowA + `','` + txA + `','apply_settlement','purchase',1,1,repeat('0',64),repeat('1',64),'` + usrA + `','forge')`},
+		{"app_direct_update", appPool, `UPDATE public.staged_lifecycle_overrides SET consumed_at = NULL`},
+		{"app_direct_delete", appPool, `DELETE FROM public.staged_lifecycle_overrides`},
+		{"worker_direct_insert", workerPool, `INSERT INTO public.staged_lifecycle_overrides (family_id, account_id, batch_id, staged_row_id, target_tx_id, resolution_action, operation_type, batch_revision, staged_row_revision, staged_identity_digest, target_identity_digest, actor_user_id, reason) VALUES ('` + famA + `','` + accA + `','` + batA + `','` + rowA + `','` + txA + `','apply_settlement','purchase',1,1,repeat('0',64),repeat('1',64),'` + usrA + `','forge')`},
+		{"worker_exec_record", workerPool, `SELECT public.record_staged_lifecycle_override('` + famA + `','` + usrA + `','` + batA + `','` + rowA + `','` + txA + `','apply_settlement',NULL,NULL,'worker forge',NULL,NULL)`},
+		{"worker_exec_consume", workerPool, `SELECT public.consume_staged_lifecycle_override('` + famA + `','` + accA + `','` + batA + `','` + rowA + `','` + txA + `','apply_settlement',repeat('0',64),repeat('1',64))`},
+	} {
+		txTest, err := tc.p.Begin(ctx)
+		if err != nil {
+			t.Fatalf("%s begin failed: %v", tc.name, err)
+		}
+		_, _ = txTest.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famA)
+		_, _ = txTest.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, usrA)
+		if _, err := txTest.Exec(ctx, tc.sql); err == nil {
+			_ = txTest.Rollback(ctx)
+			t.Fatalf("SECURITY VIOLATION: %s succeeded unexpectedly", tc.name)
+		}
+		_ = txTest.Rollback(ctx)
+	}
+
+	// 5. Verify direct row_revision tampering is rejected & valid override + cross-family RLS isolation works
+	txAppA, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txAppA failed: %v", err)
+	}
+	_, _ = txAppA.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famA)
+	_, _ = txAppA.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, usrA)
+	_, _ = txAppA.Exec(ctx, `SAVEPOINT sp_tamper`)
+	if _, err := txAppA.Exec(ctx, `UPDATE public.staged_bank_transactions SET row_revision = 99 WHERE id = $1`, rowA); err == nil {
+		_ = txAppA.Rollback(ctx)
+		t.Fatal("expected direct row_revision modification to be rejected by trigger")
+	}
+	_, _ = txAppA.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_tamper`)
+
+	var ovID string
+	if err := txAppA.QueryRow(ctx, `SELECT public.record_staged_lifecycle_override($1,$2,$3,$4,$5,'apply_settlement',NULL,NULL,'verified user link',NULL,NULL)::text`,
+		famA, usrA, batA, rowA, txA).Scan(&ovID); err != nil {
+		_ = txAppA.Rollback(ctx)
+		t.Fatalf("record_staged_lifecycle_override failed for authorized owner: %v", err)
+	}
+	if err := txAppA.Commit(ctx); err != nil {
+		t.Fatalf("commit txAppA failed: %v", err)
+	}
+
+	// Family B must see 0 rows in staged_lifecycle_overrides under RLS
+	txAppB, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin txAppB failed: %v", err)
+	}
+	_, _ = txAppB.Exec(ctx, `SELECT set_config('app.current_family_id', $1, true)`, famB)
+	_, _ = txAppB.Exec(ctx, `SELECT set_config('app.current_user_id', $1, true)`, usrB)
+	var visibleToB int
+	if err := txAppB.QueryRow(ctx, `SELECT count(*) FROM public.staged_lifecycle_overrides`).Scan(&visibleToB); err != nil {
+		_ = txAppB.Rollback(ctx)
+		t.Fatalf("select as family B failed: %v", err)
+	}
+	_ = txAppB.Rollback(ctx)
+	if visibleToB != 0 {
+		t.Fatalf("RLS VIOLATION: family B saw %d override rows belonging to family A", visibleToB)
+	}
+
+	// 6. Clean 24 -> 23 -> 24 downgrade/upgrade cycle
+	if err := m.Migrate(23); err != nil {
+		t.Fatalf("downgrade 24->23 failed: %v", err)
+	}
+	var leftoverTbl, leftoverFn, leftoverCol int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='staged_lifecycle_overrides'`).Scan(&leftoverTbl)
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM pg_proc WHERE proname IN ('record_staged_lifecycle_override','consume_staged_lifecycle_override','compute_staged_identity_digest','compute_existing_tx_identity_digest','len_prefix_field','trg_staged_row_revision_guard','trg_invalidate_staged_lifecycle_override')`).Scan(&leftoverFn)
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='staged_bank_transactions' AND column_name='row_revision'`).Scan(&leftoverCol)
+	if leftoverTbl != 0 || leftoverFn != 0 || leftoverCol != 0 {
+		t.Fatalf("dirty downgrade 24->23: tbl=%d fn=%d col=%d", leftoverTbl, leftoverFn, leftoverCol)
+	}
+
+	if err := m.Migrate(24); err != nil {
+		t.Fatalf("re-upgrade 23->24 failed: %v", err)
+	}
+	ver, dirty, err := m.Version()
+	if err != nil || ver != 24 || dirty {
+		t.Fatalf("expected clean version 24 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
 	}
 }

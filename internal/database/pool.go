@@ -121,6 +121,7 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
+		"staged_lifecycle_overrides",
 	}
 	rows, err := pool.Query(ctx, `
 		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
@@ -349,6 +350,7 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
+		"staged_lifecycle_overrides",
 	}
 	var unforcedCount int
 	err = pool.QueryRow(ctx, `
@@ -549,6 +551,24 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 		// 3. audit_logs
 		{
 			TableName:  "audit_logs",
+			PolicyName: "rls_audit_logs_admin_insert",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "INSERT",
+			Qual:       "",
+			WithCheck:  "true",
+		},
+		{
+			TableName:  "audit_logs",
+			PolicyName: "rls_audit_logs_admin_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "SELECT",
+			Qual:       "true",
+			WithCheck:  "",
+		},
+		{
+			TableName:  "audit_logs",
 			PolicyName: "rls_audit_logs_insert",
 			Permissive: "PERMISSIVE",
 			Roles:      []string{"family_app", "family_worker"},
@@ -576,6 +596,15 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 			WithCheck:  "(family_id = get_current_family_id())",
 		},
 		// 5. bank_transactions
+		{
+			TableName:  "bank_transactions",
+			PolicyName: "rls_bank_tx_admin_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "SELECT",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "",
+		},
 		{
 			TableName:  "bank_transactions",
 			PolicyName: "rls_bank_tx_insert",
@@ -606,6 +635,15 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 		// 6. cards
 		{
 			TableName:  "cards",
+			PolicyName: "rls_cards_admin_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "SELECT",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "",
+		},
+		{
+			TableName:  "cards",
 			PolicyName: "rls_cards_all",
 			Permissive: "PERMISSIVE",
 			Roles:      []string{"family_app", "family_worker"},
@@ -614,6 +652,15 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 			WithCheck:  "(family_id = get_current_family_id())",
 		},
 		// 7. categories
+		{
+			TableName:  "categories",
+			PolicyName: "rls_categories_admin_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "SELECT",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "",
+		},
 		{
 			TableName:  "categories",
 			PolicyName: "rls_categories_all",
@@ -653,6 +700,15 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 			WithCheck:  "",
 		},
 		// 10. family_members
+		{
+			TableName:  "family_members",
+			PolicyName: "rls_family_members_admin_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "SELECT",
+			Qual:       "true",
+			WithCheck:  "",
+		},
 		{
 			TableName:  "family_members",
 			PolicyName: "rls_family_members_auth_definer",
@@ -708,6 +764,25 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 			Cmd:        "ALL",
 			Qual:       "(family_id = get_current_family_id())",
 			WithCheck:  "(family_id = get_current_family_id())",
+		},
+		// 12b. staged_lifecycle_overrides
+		{
+			TableName:  "staged_lifecycle_overrides",
+			PolicyName: "rls_slo_admin_all",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_admin"},
+			Cmd:        "ALL",
+			Qual:       "true",
+			WithCheck:  "true",
+		},
+		{
+			TableName:  "staged_lifecycle_overrides",
+			PolicyName: "rls_slo_app_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_app"},
+			Cmd:        "SELECT",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "",
 		},
 		// 13. transfer_matches
 		{

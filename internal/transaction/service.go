@@ -263,13 +263,86 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 		s.BeforeInitialWriteHook(connectionID)
 	}
 
+	// Validate & deduplicate provider accounts before entering the DB transaction.
+	seenAccountExtIDs := make(map[string]struct{}, len(accountDTOs))
+	dtoByExtID := make(map[string]connector.AccountDTO, len(accountDTOs))
+	accountExtIDs := make([]string, 0, len(accountDTOs))
+	for i := range accountDTOs {
+		extID := strings.TrimSpace(accountDTOs[i].ExternalID)
+		if extID == "" {
+			err := errors.New("provider returned account with empty external_id")
+			s.recordConnectionFailure(ctx, familyID, connectionID, syncToken, syncVersion, fencingToken, err)
+			return nil, fmt.Errorf("failed to synchronize accounts and cards: %w", err)
+		}
+		if _, dup := seenAccountExtIDs[extID]; dup {
+			err := fmt.Errorf("provider returned duplicate account external_id %q", extID)
+			s.recordConnectionFailure(ctx, familyID, connectionID, syncToken, syncVersion, fencingToken, err)
+			return nil, fmt.Errorf("failed to synchronize accounts and cards: %w", err)
+		}
+		seenAccountExtIDs[extID] = struct{}{}
+		dtoCopy := accountDTOs[i]
+		dtoCopy.ExternalID = extID
+		dtoByExtID[extID] = dtoCopy
+		accountExtIDs = append(accountExtIDs, extID)
+	}
+
 	err = database.WithFamilyTx(syncCtx, s.pool, familyID, func(tx pgx.Tx) error {
-		// Verify complete sync ownership tuple
+		// Verify complete sync ownership tuple (locks bank_connections FOR UPDATE first)
 		if err := verifySyncOwnershipTx(syncCtx, tx, *ownership); err != nil {
 			return err
 		}
 
-		for _, accDTO := range accountDTOs {
+		// Enforce global canonical account lock order (ORDER BY accounts.id ASC FOR UPDATE)
+		// BEFORE any accounts upsert or cards mutation so SyncConnection can never invert lock
+		// order against IngestBatch or any other multi-account writer (prevents SQLSTATE 40P01).
+		orderedDTOs := make([]connector.AccountDTO, 0, len(accountExtIDs))
+		preLockedExisting := make(map[string]uuid.UUID, len(accountExtIDs))
+		if len(accountExtIDs) > 0 {
+			lockRows, err := tx.Query(syncCtx, `
+				SELECT id, external_id
+				FROM public.accounts
+				WHERE family_id = $1
+				  AND bank_connection_id = $2
+				  AND external_id = ANY($3::text[])
+				ORDER BY id ASC
+				FOR UPDATE
+			`, familyID, connectionID, accountExtIDs)
+			if err != nil {
+				return fmt.Errorf("failed to pre-lock existing accounts in canonical UUID order: %w", err)
+			}
+			for lockRows.Next() {
+				var existingID uuid.UUID
+				var existingExtID string
+				if err := lockRows.Scan(&existingID, &existingExtID); err != nil {
+					lockRows.Close()
+					return fmt.Errorf("failed to scan locked account: %w", err)
+				}
+				preLockedExisting[existingExtID] = existingID
+				if dto, ok := dtoByExtID[existingExtID]; ok {
+					orderedDTOs = append(orderedDTOs, dto)
+				}
+			}
+			if err := lockRows.Err(); err != nil {
+				lockRows.Close()
+				return fmt.Errorf("failed iterating pre-locked accounts: %w", err)
+			}
+			lockRows.Close()
+
+			// Append newly discovered accounts in deterministic external_id order after all
+			// pre-locked existing accounts (sorted by id ASC).
+			newExtIDs := make([]string, 0, len(accountExtIDs)-len(preLockedExisting))
+			for _, extID := range accountExtIDs {
+				if _, exists := preLockedExisting[extID]; !exists {
+					newExtIDs = append(newExtIDs, extID)
+				}
+			}
+			sort.Strings(newExtIDs)
+			for _, extID := range newExtIDs {
+				orderedDTOs = append(orderedDTOs, dtoByExtID[extID])
+			}
+		}
+
+		for _, accDTO := range orderedDTOs {
 			var currBal, debtBal, availBal, credLim, stmtBal, minPay *int64
 			if accDTO.Balance != nil {
 				currBal = &accDTO.Balance.MinorUnits
@@ -303,7 +376,7 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 			var isInserted bool
 			newAccID := uuid.New()
 
-			err := tx.QueryRow(ctx, `
+			err := tx.QueryRow(syncCtx, `
 				INSERT INTO public.accounts (
 					id, family_id, bank_connection_id, owner_user_id,
 					external_id, name, type, currency,
@@ -344,12 +417,14 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 			}
 			accountMap[accDTO.ExternalID] = accID
 
-			// Primary Card Synchronization per account:
-			// Follow Stage 1 account-first lock ordering to serialize concurrent card syncs
-			var lockedAccID uuid.UUID
-			err = tx.QueryRow(ctx, "SELECT id FROM public.accounts WHERE family_id = $1 AND id = $2 FOR UPDATE", familyID, accID).Scan(&lockedAccID)
-			if err != nil {
-				return fmt.Errorf("failed to acquire account lock for card synchronization: %w", err)
+			// Ensure newly inserted account row is also locked FOR UPDATE before card mutations
+			// (existing accounts are already locked in canonical ORDER BY id ASC above).
+			if _, wasPreLocked := preLockedExisting[accDTO.ExternalID]; !wasPreLocked {
+				var lockedAccID uuid.UUID
+				err = tx.QueryRow(syncCtx, "SELECT id FROM public.accounts WHERE family_id = $1 AND id = $2 FOR UPDATE", familyID, accID).Scan(&lockedAccID)
+				if err != nil {
+					return fmt.Errorf("failed to acquire account lock for card synchronization: %w", err)
+				}
 			}
 
 			// Validate complete provider card set:
@@ -377,7 +452,7 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 
 			// If an incoming card is primary, clear is_primary on existing cards for this account first
 			if designatedPrimaryExtID != nil {
-				_, err := tx.Exec(ctx, `
+				_, err := tx.Exec(syncCtx, `
 					UPDATE public.cards
 					SET is_primary = FALSE, updated_at = NOW()
 					WHERE family_id = $1 AND account_id = $2 AND is_primary = TRUE AND external_id != $3
@@ -405,7 +480,7 @@ func (s *Service) SyncConnection(ctx context.Context, familyID, connectionID uui
 				}
 
 				newCardID := uuid.New()
-				err := tx.QueryRow(ctx, `
+				err := tx.QueryRow(syncCtx, `
 					INSERT INTO public.cards (
 						id, family_id, account_id, owner_user_id,
 						external_id, masked_pan, display_name, payment_system,

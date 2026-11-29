@@ -186,7 +186,7 @@ func (r *Repository) GetStagedTransactionsByBatch(ctx context.Context, tx DBTX, 
 		       row_index, transaction_time, settled_time, amount_minor, currency,
 		       account_amount_minor, account_currency, operation_type, booking_status,
 		       raw_description, merchant_name, mcc, bank_category, category_id, import_fingerprint,
-		       duplicate_status, matched_existing_tx_id, resolution_action, created_at
+		       duplicate_status, matched_existing_tx_id, resolution_action, row_revision, created_at
 		FROM public.staged_bank_transactions
 		WHERE family_id = $1 AND batch_id = $2
 		ORDER BY row_index ASC
@@ -205,7 +205,7 @@ func (r *Repository) GetStagedTransactionsByBatch(ctx context.Context, tx DBTX, 
 			&st.RowIndex, &st.TransactionTime, &st.SettledTime, &st.AmountMinor, &st.Currency,
 			&st.AccountAmountMinor, &st.AccountCurrency, &st.OperationType, &st.BookingStatus,
 			&st.RawDescription, &st.MerchantName, &st.MCC, &st.BankCategory, &st.CategoryID, &st.ImportFingerprint,
-			&st.DuplicateStatus, &st.MatchedExistingTxID, &st.ResolutionAction, &st.CreatedAt,
+			&st.DuplicateStatus, &st.MatchedExistingTxID, &st.ResolutionAction, &st.RowRevision, &st.CreatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan staged_bank_transaction: %w", err)
@@ -221,7 +221,7 @@ func (r *Repository) GetStagedTransactionByID(ctx context.Context, tx DBTX, fami
 		       row_index, transaction_time, settled_time, amount_minor, currency,
 		       account_amount_minor, account_currency, operation_type, booking_status,
 		       raw_description, merchant_name, mcc, bank_category, category_id, import_fingerprint,
-		       duplicate_status, matched_existing_tx_id, resolution_action, created_at
+		       duplicate_status, matched_existing_tx_id, resolution_action, row_revision, created_at
 		FROM public.staged_bank_transactions
 		WHERE family_id = $1 AND id = $2
 	`
@@ -231,7 +231,7 @@ func (r *Repository) GetStagedTransactionByID(ctx context.Context, tx DBTX, fami
 		&st.RowIndex, &st.TransactionTime, &st.SettledTime, &st.AmountMinor, &st.Currency,
 		&st.AccountAmountMinor, &st.AccountCurrency, &st.OperationType, &st.BookingStatus,
 		&st.RawDescription, &st.MerchantName, &st.MCC, &st.BankCategory, &st.CategoryID, &st.ImportFingerprint,
-		&st.DuplicateStatus, &st.MatchedExistingTxID, &st.ResolutionAction, &st.CreatedAt,
+		&st.DuplicateStatus, &st.MatchedExistingTxID, &st.ResolutionAction, &st.RowRevision, &st.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -245,7 +245,7 @@ func (r *Repository) GetStagedTransactionByID(ctx context.Context, tx DBTX, fami
 func (r *Repository) UpdateStagedResolution(ctx context.Context, tx DBTX, familyID, stagedID uuid.UUID, action string) error {
 	query := `
 		UPDATE public.staged_bank_transactions
-		SET resolution_action = $1
+		SET resolution_action = $1::varchar
 		WHERE family_id = $2 AND id = $3
 	`
 	res, err := tx.Exec(ctx, query, action, familyID, stagedID)
@@ -263,11 +263,17 @@ func (r *Repository) UpdateStagedRow(ctx context.Context, tx DBTX, familyID, sta
 		UPDATE public.staged_bank_transactions
 		SET category_id = COALESCE($1, category_id),
 		    operation_type = COALESCE($2, operation_type),
-		    resolution_action = COALESCE($3, resolution_action),
-		    matched_existing_tx_id = COALESCE($4, matched_existing_tx_id),
+		    resolution_action = COALESCE($3::varchar, resolution_action),
+		    matched_existing_tx_id = CASE
+		        WHEN $4::uuid IS NOT NULL THEN $4::uuid
+		        WHEN $3::varchar IS NOT NULL
+		             AND $3::varchar NOT IN ('apply_settlement', 'release_pending')
+		             AND resolution_action IN ('apply_settlement', 'release_pending') THEN NULL
+		        ELSE matched_existing_tx_id
+		    END,
 		    duplicate_status = CASE
-		        WHEN $3 = 'apply_settlement' THEN 'settlement_update'
-		        WHEN $3 = 'release_pending' THEN 'cancellation_update'
+		        WHEN $3::varchar = 'apply_settlement' THEN 'settlement_update'
+		        WHEN $3::varchar = 'release_pending' THEN 'cancellation_update'
 		        ELSE duplicate_status
 		    END
 		WHERE family_id = $5 AND id = $6
