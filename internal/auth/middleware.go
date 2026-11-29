@@ -2,11 +2,11 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/khaliullov/family-finance/internal/api/httpx"
 )
 
 type contextKey string
@@ -15,6 +15,13 @@ const (
 	claimsCtxKey   contextKey = "auth_claims"
 	familyIDCtxKey contextKey = "auth_family_id"
 	roleCtxKey     contextKey = "auth_role"
+)
+
+// Canonical family membership roles persisted in public.family_members.role.
+const (
+	RoleOwner   = "owner"
+	RolePartner = "partner"
+	RoleViewer  = "viewer"
 )
 
 // ClaimsFromContext extracts the parsed JWT Claims from request context.
@@ -26,7 +33,7 @@ func ClaimsFromContext(ctx context.Context) (*Claims, bool) {
 // UserIDFromContext extracts authenticated UserID from request context.
 func UserIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 	c, ok := ClaimsFromContext(ctx)
-	if !ok || c == nil {
+	if !ok || c == nil || c.UserID == uuid.Nil {
 		return uuid.Nil, false
 	}
 	return c.UserID, true
@@ -41,17 +48,32 @@ func FamilyIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 // RoleFromContext extracts current active family Role from request context.
 func RoleFromContext(ctx context.Context) (string, bool) {
 	r, ok := ctx.Value(roleCtxKey).(string)
+	r = strings.ToLower(strings.TrimSpace(r))
 	return r, ok && r != ""
+}
+
+// HasAllowedRole reports whether role (case-insensitive) matches any entry in allowed.
+func HasAllowedRole(role string, allowed ...string) bool {
+	norm := strings.ToLower(strings.TrimSpace(role))
+	if norm == "" {
+		return false
+	}
+	for _, candidate := range allowed {
+		if norm == strings.ToLower(strings.TrimSpace(candidate)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ContextWithFamilyAndUser attaches authenticated family and user identities to context for testing or internal dispatch.
 func ContextWithFamilyAndUser(ctx context.Context, familyID, userID uuid.UUID, role string) context.Context {
 	ctx = context.WithValue(ctx, familyIDCtxKey, familyID)
-	ctx = context.WithValue(ctx, roleCtxKey, role)
+	ctx = context.WithValue(ctx, roleCtxKey, strings.ToLower(strings.TrimSpace(role)))
 	ctx = context.WithValue(ctx, claimsCtxKey, &Claims{
 		UserID:   userID,
 		FamilyID: familyID,
-		Role:     role,
+		Role:     strings.ToLower(strings.TrimSpace(role)),
 	})
 	return ctx
 }
@@ -62,31 +84,39 @@ func AuthMiddleware(jwtMgr *JWTManager, repo Repository) func(http.Handler) http
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
 			if authHeader == "" {
-				writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing Authorization header")
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("missing Authorization header"))
 				return
 			}
 
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-				writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "invalid Authorization header format; expected Bearer <token>")
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid Authorization header format; expected Bearer <token>"))
 				return
 			}
 
 			tokenStr := strings.TrimSpace(parts[1])
+			if tokenStr == "" {
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid or expired access token"))
+				return
+			}
+
 			claims, err := jwtMgr.ValidateToken(tokenStr)
 			if err != nil {
-				writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "invalid or expired access token")
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid or expired access token"))
 				return
 			}
 
 			activeFamilyID := claims.FamilyID
 
-			// Client-specified family context switching via X-Family-ID header
+			// Client-specified family context switching via X-Family-ID header (selector only; verified against DB below)
 			targetFamilyHeader := strings.TrimSpace(r.Header.Get("X-Family-ID"))
 			if targetFamilyHeader != "" {
 				parsedFamilyID, err := uuid.Parse(targetFamilyHeader)
-				if err != nil {
-					writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid X-Family-ID header format; expected UUID")
+				if err != nil || parsedFamilyID == uuid.Nil {
+					httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid X-Family-ID header format; expected non-nil UUID", httpx.FieldError{
+						Name:   "X-Family-ID",
+						Reason: "must be a valid non-nil UUID",
+					}))
 					return
 				}
 				activeFamilyID = parsedFamilyID
@@ -95,7 +125,7 @@ func AuthMiddleware(jwtMgr *JWTManager, repo Repository) func(http.Handler) http
 			// Validate active family membership against database - never rely exclusively on potentially stale JWT claims!
 			memberships, err := repo.GetFamilyMemberships(r.Context(), claims.UserID)
 			if err != nil {
-				writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to verify family membership")
+				httpx.WriteAPIError(w, r, httpx.InternalError())
 				return
 			}
 
@@ -104,13 +134,13 @@ func AuthMiddleware(jwtMgr *JWTManager, repo Repository) func(http.Handler) http
 			for _, m := range memberships {
 				if m.FamilyID == activeFamilyID {
 					isMember = true
-					activeRole = m.Role
+					activeRole = strings.ToLower(strings.TrimSpace(m.Role))
 					break
 				}
 			}
 
 			if !isMember {
-				writeJSONProblem(w, http.StatusForbidden, "Forbidden", "user is not a member of the requested family")
+				httpx.WriteAPIError(w, r, httpx.Forbidden("user is not a member of the requested family"))
 				return
 			}
 
@@ -123,13 +153,40 @@ func AuthMiddleware(jwtMgr *JWTManager, repo Repository) func(http.Handler) http
 	}
 }
 
-func writeJSONProblem(w http.ResponseWriter, status int, title, detail string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"type":   "about:blank",
-		"title":  title,
-		"status": status,
-		"detail": detail,
-	})
+// RequireRoles enforces explicit family role authorization at the HTTP middleware boundary.
+// Must be composed inside AuthMiddleware so user, family, and role are database-verified.
+func RequireRoles(allowed ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := UserIDFromContext(r.Context()); !ok {
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("authentication required"))
+				return
+			}
+			if _, ok := FamilyIDFromContext(r.Context()); !ok {
+				httpx.WriteAPIError(w, r, httpx.Unauthorized("missing active family context"))
+				return
+			}
+			role, ok := RoleFromContext(r.Context())
+			if !ok || !HasAllowedRole(role, allowed...) {
+				httpx.WriteAPIError(w, r, httpx.Forbidden("insufficient family role permissions for this operation"))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RequireReadRole permits owner, partner, and viewer members of the verified active family.
+func RequireReadRole(next http.Handler) http.Handler {
+	return RequireRoles(RoleOwner, RolePartner, RoleViewer)(next)
+}
+
+// RequireWriteRole permits owner and partner members and explicitly denies viewer or unknown roles.
+func RequireWriteRole(next http.Handler) http.Handler {
+	return RequireRoles(RoleOwner, RolePartner)(next)
+}
+
+// RequireOwnerRole permits only family owners.
+func RequireOwnerRole(next http.Handler) http.Handler {
+	return RequireRoles(RoleOwner)(next)
 }

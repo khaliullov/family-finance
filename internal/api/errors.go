@@ -2,13 +2,13 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/khaliullov/family-finance/internal/account"
+	"github.com/khaliullov/family-finance/internal/api/httpx"
 	"github.com/khaliullov/family-finance/internal/auth"
 	"github.com/khaliullov/family-finance/internal/categorizer"
 	"github.com/khaliullov/family-finance/internal/database"
@@ -16,157 +16,56 @@ import (
 	"github.com/khaliullov/family-finance/internal/transfermatch"
 )
 
+// Re-export shared RFC 7807 error codes and types from internal/api/httpx so all packages
+// share one canonical error contract without circular imports.
 const (
-	problemBaseURI = "https://familyfinance.local/errors/"
+	CodeBadRequest           = httpx.CodeBadRequest
+	CodeValidationError      = httpx.CodeValidationError
+	CodeUnknownField         = httpx.CodeUnknownField
+	CodeTrailingData         = httpx.CodeTrailingData
+	CodeDuplicateKey         = httpx.CodeDuplicateKey
+	CodeInvalidUUID          = httpx.CodeInvalidUUID
+	CodeInvalidCursor        = httpx.CodeInvalidCursor
+	CodeInvalidPagination    = httpx.CodeInvalidPagination
+	CodeInvalidFilter        = httpx.CodeInvalidFilter
+	CodeUnauthorized         = httpx.CodeUnauthorized
+	CodeForbidden            = httpx.CodeForbidden
+	CodeNotFound             = httpx.CodeNotFound
+	CodeMethodNotAllowed     = httpx.CodeMethodNotAllowed
+	CodeConflict             = httpx.CodeConflict
+	CodePayloadTooLarge      = httpx.CodePayloadTooLarge
+	CodeUnsupportedMediaType = httpx.CodeUnsupportedMediaType
+	CodeUnprocessableEntity  = httpx.CodeUnprocessableEntity
+	CodeRateLimited          = httpx.CodeRateLimited
+	CodeInternalError        = httpx.CodeInternalError
+	CodeNotImplemented       = httpx.CodeNotImplemented
+	CodeServiceUnavailable   = httpx.CodeServiceUnavailable
 )
 
-// Stable machine-readable error codes emitted in RFC 7807 Problem responses.
-const (
-	CodeBadRequest           = "BAD_REQUEST"
-	CodeValidationError      = "VALIDATION_ERROR"
-	CodeUnknownField         = "UNKNOWN_FIELD"
-	CodeTrailingData         = "TRAILING_DATA"
-	CodeInvalidUUID          = "INVALID_UUID"
-	CodeInvalidCursor        = "INVALID_CURSOR"
-	CodeInvalidPagination    = "INVALID_PAGINATION"
-	CodeInvalidFilter        = "INVALID_FILTER"
-	CodeUnauthorized         = "UNAUTHORIZED"
-	CodeForbidden            = "FORBIDDEN"
-	CodeNotFound             = "NOT_FOUND"
-	CodeConflict             = "CONFLICT"
-	CodePayloadTooLarge      = "PAYLOAD_TOO_LARGE"
-	CodeUnsupportedMediaType = "UNSUPPORTED_MEDIA_TYPE"
-	CodeUnprocessableEntity  = "UNPROCESSABLE_ENTITY"
-	CodeRateLimited          = "RATE_LIMITED"
-	CodeInternalError        = "INTERNAL_ERROR"
-	CodeServiceUnavailable   = "SERVICE_UNAVAILABLE"
+type (
+	FieldError = httpx.FieldError
+	Problem    = httpx.Problem
+	APIError   = httpx.APIError
 )
 
-// FieldError describes a single validation failure on a request parameter or JSON field.
-type FieldError struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
-// Problem represents an RFC 7807 application/problem+json HTTP error response.
-type Problem struct {
-	Type          string       `json:"type"`
-	Title         string       `json:"title"`
-	Status        int          `json:"status"`
-	Code          string       `json:"code"`
-	Detail        string       `json:"detail,omitempty"`
-	Instance      string       `json:"instance,omitempty"`
-	RequestID     string       `json:"request_id,omitempty"`
-	InvalidParams []FieldError `json:"invalid_params,omitempty"`
-}
-
-// APIError is a typed HTTP-layer error that carries a safe RFC 7807 Problem payload.
-type APIError struct {
-	Problem Problem
-}
-
-func (e *APIError) Error() string {
-	if e.Problem.Detail != "" {
-		return e.Problem.Detail
-	}
-	return e.Problem.Title
-}
-
-func newProblem(status int, slug, code, title, detail string, fields ...FieldError) Problem {
-	return Problem{
-		Type:          problemBaseURI + slug,
-		Title:         title,
-		Status:        status,
-		Code:          code,
-		Detail:        detail,
-		InvalidParams: fields,
-	}
-}
-
-// BadRequest builds a 400 Bad Request APIError.
-func BadRequest(code, detail string, fields ...FieldError) *APIError {
-	if code == "" {
-		code = CodeBadRequest
-	}
-	return &APIError{Problem: newProblem(http.StatusBadRequest, "bad-request", code, "Bad Request", detail, fields...)}
-}
-
-// Unauthorized builds a 401 Unauthorized APIError.
-func Unauthorized(detail string) *APIError {
-	if detail == "" {
-		detail = "authentication required"
-	}
-	return &APIError{Problem: newProblem(http.StatusUnauthorized, "unauthorized", CodeUnauthorized, "Unauthorized", detail)}
-}
-
-// Forbidden builds a 403 Forbidden APIError.
-func Forbidden(detail string) *APIError {
-	if detail == "" {
-		detail = "access to this resource or action is forbidden"
-	}
-	return &APIError{Problem: newProblem(http.StatusForbidden, "forbidden", CodeForbidden, "Forbidden", detail)}
-}
-
-// NotFound builds a 404 Not Found APIError.
-func NotFound(detail string) *APIError {
-	if detail == "" {
-		detail = "requested resource was not found"
-	}
-	return &APIError{Problem: newProblem(http.StatusNotFound, "not-found", CodeNotFound, "Not Found", detail)}
-}
-
-// Conflict builds a 409 Conflict APIError.
-func Conflict(detail string) *APIError {
-	if detail == "" {
-		detail = "request conflicts with current resource state"
-	}
-	return &APIError{Problem: newProblem(http.StatusConflict, "conflict", CodeConflict, "Conflict", detail)}
-}
-
-// PayloadTooLarge builds a 413 Payload Too Large APIError.
-func PayloadTooLarge(detail string) *APIError {
-	if detail == "" {
-		detail = "request body exceeds maximum allowed size"
-	}
-	return &APIError{Problem: newProblem(http.StatusRequestEntityTooLarge, "payload-too-large", CodePayloadTooLarge, "Payload Too Large", detail)}
-}
-
-// UnsupportedMediaType builds a 415 Unsupported Media Type APIError.
-func UnsupportedMediaType(detail string) *APIError {
-	if detail == "" {
-		detail = "Content-Type must be application/json"
-	}
-	return &APIError{Problem: newProblem(http.StatusUnsupportedMediaType, "unsupported-media-type", CodeUnsupportedMediaType, "Unsupported Media Type", detail)}
-}
-
-// UnprocessableEntity builds a 422 Unprocessable Entity APIError.
-func UnprocessableEntity(detail string, fields ...FieldError) *APIError {
-	if detail == "" {
-		detail = "request failed semantic validation"
-	}
-	return &APIError{Problem: newProblem(http.StatusUnprocessableEntity, "unprocessable-entity", CodeUnprocessableEntity, "Unprocessable Entity", detail, fields...)}
-}
-
-// TooManyRequests builds a 429 Too Many Requests APIError.
-func TooManyRequests(detail string) *APIError {
-	if detail == "" {
-		detail = "rate limit exceeded; please retry later"
-	}
-	return &APIError{Problem: newProblem(http.StatusTooManyRequests, "rate-limited", CodeRateLimited, "Too Many Requests", detail)}
-}
-
-// InternalError builds a generic 500 Internal Server Error APIError without leaking internal state.
-func InternalError() *APIError {
-	return &APIError{Problem: newProblem(http.StatusInternalServerError, "internal-error", CodeInternalError, "Internal Server Error", "an unexpected internal error occurred")}
-}
-
-// ServiceUnavailable builds a 503 Service Unavailable APIError.
-func ServiceUnavailable(detail string) *APIError {
-	if detail == "" {
-		detail = "service dependency is temporarily unavailable"
-	}
-	return &APIError{Problem: newProblem(http.StatusServiceUnavailable, "service-unavailable", CodeServiceUnavailable, "Service Unavailable", detail)}
-}
+// Constructor aliases backed by internal/api/httpx.
+var (
+	BadRequest           = httpx.BadRequest
+	Unauthorized         = httpx.Unauthorized
+	Forbidden            = httpx.Forbidden
+	NotFound             = httpx.NotFound
+	MethodNotAllowed     = httpx.MethodNotAllowed
+	Conflict             = httpx.Conflict
+	PayloadTooLarge      = httpx.PayloadTooLarge
+	UnsupportedMediaType = httpx.UnsupportedMediaType
+	UnprocessableEntity  = httpx.UnprocessableEntity
+	TooManyRequests      = httpx.TooManyRequests
+	InternalError        = httpx.InternalError
+	NotImplemented       = httpx.NotImplemented
+	ServiceUnavailable   = httpx.ServiceUnavailable
+	WriteProblem         = httpx.WriteProblem
+	WriteJSON            = httpx.WriteJSON
+)
 
 // MapDomainError translates domain, transport, and database errors into a safe RFC 7807 Problem.
 // It NEVER echoes raw PostgreSQL messages, constraint names, SQL queries, or stack traces.
@@ -337,40 +236,7 @@ func safeSemanticMessage(err error) string {
 	}
 }
 
-// WriteProblem serializes an RFC 7807 Problem response with Content-Type application/problem+json.
-func WriteProblem(w http.ResponseWriter, r *http.Request, p Problem) {
-	if p.Status == 0 {
-		p.Status = http.StatusInternalServerError
-	}
-	if p.Type == "" {
-		p.Type = problemBaseURI + "internal-error"
-	}
-	if p.Code == "" {
-		p.Code = CodeInternalError
-	}
-	if r != nil {
-		if p.Instance == "" {
-			p.Instance = r.URL.Path
-		}
-		if p.RequestID == "" {
-			p.RequestID = RequestIDFromContext(r.Context())
-		}
-	}
-	w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
-	w.WriteHeader(p.Status)
-	_ = json.NewEncoder(w).Encode(p)
-}
-
 // WriteError maps err via MapDomainError and writes the resulting RFC 7807 Problem response.
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 	WriteProblem(w, r, MapDomainError(err))
-}
-
-// WriteJSON writes a JSON response with UTF-8 content type.
-func WriteJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	if payload != nil {
-		_ = json.NewEncoder(w).Encode(payload)
-	}
 }

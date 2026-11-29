@@ -1,12 +1,13 @@
 package account
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/khaliullov/family-finance/internal/api/httpx"
 	"github.com/khaliullov/family-finance/internal/auth"
 	"github.com/khaliullov/family-finance/internal/domain"
 )
@@ -22,31 +23,67 @@ func NewHandler(service *Service) *Handler {
 }
 
 // RegisterRoutes registers all account and card endpoints on the provided ServeMux.
-// All endpoints are protected by the provided authentication middleware.
+// Read routes permit owner, partner, and viewer; write routes strictly permit owner and partner.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, authMw func(http.Handler) http.Handler) {
+	readGuard := func(fn http.HandlerFunc) http.Handler {
+		return authMw(auth.RequireReadRole(fn))
+	}
+	writeGuard := func(fn http.HandlerFunc) http.Handler {
+		return authMw(auth.RequireWriteRole(fn))
+	}
+
 	register := func(prefix string) {
 		// Accounts
-		mux.Handle("GET "+prefix+"/accounts", authMw(http.HandlerFunc(h.HandleListAccounts)))
-		mux.Handle("POST "+prefix+"/accounts", authMw(http.HandlerFunc(h.HandleCreateAccount)))
-		mux.Handle("GET "+prefix+"/accounts/{id}", authMw(http.HandlerFunc(h.HandleGetAccount)))
-		mux.Handle("PATCH "+prefix+"/accounts/{id}", authMw(http.HandlerFunc(h.HandleUpdateAccount)))
-		mux.Handle("POST "+prefix+"/accounts/{id}/archive", authMw(http.HandlerFunc(h.HandleArchiveAccount)))
-		mux.Handle("DELETE "+prefix+"/accounts/{id}", authMw(http.HandlerFunc(h.HandleArchiveAccount)))
-		mux.Handle("GET "+prefix+"/accounts/{id}/balance", authMw(http.HandlerFunc(h.HandleGetAccountBalance)))
+		mux.Handle("GET "+prefix+"/accounts", readGuard(h.HandleListAccounts))
+		mux.Handle("POST "+prefix+"/accounts", writeGuard(h.HandleCreateAccount))
+		mux.Handle("GET "+prefix+"/accounts/{id}", readGuard(h.HandleGetAccount))
+		mux.Handle("PATCH "+prefix+"/accounts/{id}", writeGuard(h.HandleUpdateAccount))
+		mux.Handle("POST "+prefix+"/accounts/{id}/archive", writeGuard(h.HandleArchiveAccount))
+		mux.Handle("DELETE "+prefix+"/accounts/{id}", writeGuard(h.HandleArchiveAccount))
+		mux.Handle("GET "+prefix+"/accounts/{id}/balance", readGuard(h.HandleGetAccountBalance))
 
 		// Cards linked to an account
-		mux.Handle("GET "+prefix+"/accounts/{id}/cards", authMw(http.HandlerFunc(h.HandleListAccountCards)))
-		mux.Handle("POST "+prefix+"/accounts/{id}/cards", authMw(http.HandlerFunc(h.HandleCreateCard)))
+		mux.Handle("GET "+prefix+"/accounts/{id}/cards", readGuard(h.HandleListAccountCards))
+		mux.Handle("POST "+prefix+"/accounts/{id}/cards", writeGuard(h.HandleCreateCard))
 
 		// Standalone Card operations
-		mux.Handle("GET "+prefix+"/cards/{id}", authMw(http.HandlerFunc(h.HandleGetCard)))
-		mux.Handle("PATCH "+prefix+"/cards/{id}", authMw(http.HandlerFunc(h.HandleUpdateCard)))
-		mux.Handle("POST "+prefix+"/cards/{id}/close", authMw(http.HandlerFunc(h.HandleCloseCard)))
-		mux.Handle("DELETE "+prefix+"/cards/{id}", authMw(http.HandlerFunc(h.HandleCloseCard)))
+		mux.Handle("GET "+prefix+"/cards/{id}", readGuard(h.HandleGetCard))
+		mux.Handle("PATCH "+prefix+"/cards/{id}", writeGuard(h.HandleUpdateCard))
+		mux.Handle("POST "+prefix+"/cards/{id}/close", writeGuard(h.HandleCloseCard))
+		mux.Handle("DELETE "+prefix+"/cards/{id}", writeGuard(h.HandleCloseCard))
 	}
 
 	register("/api/v1")
 	register("")
+}
+
+func requireFamilyAndWriteRole(w http.ResponseWriter, r *http.Request) (familyID, userID uuid.UUID, role string, ok bool) {
+	familyID, okFam := auth.FamilyIDFromContext(r.Context())
+	userID, okUser := auth.UserIDFromContext(r.Context())
+	if !okFam || !okUser || familyID == uuid.Nil || userID == uuid.Nil {
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("missing or invalid tenant family context"))
+		return uuid.Nil, uuid.Nil, "", false
+	}
+	role, hasRole := auth.RoleFromContext(r.Context())
+	if !hasRole || !auth.HasAllowedRole(role, auth.RoleOwner, auth.RolePartner) {
+		httpx.WriteAPIError(w, r, httpx.Forbidden("insufficient family role permissions for this operation"))
+		return uuid.Nil, uuid.Nil, "", false
+	}
+	return familyID, userID, role, true
+}
+
+func requireFamilyReadRole(w http.ResponseWriter, r *http.Request) (familyID uuid.UUID, ok bool) {
+	familyID, okFam := auth.FamilyIDFromContext(r.Context())
+	if !okFam || familyID == uuid.Nil {
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("missing or invalid tenant family context"))
+		return uuid.Nil, false
+	}
+	role, hasRole := auth.RoleFromContext(r.Context())
+	if !hasRole || !auth.HasAllowedRole(role, auth.RoleOwner, auth.RolePartner, auth.RoleViewer) {
+		httpx.WriteAPIError(w, r, httpx.Forbidden("insufficient family role permissions for this operation"))
+		return uuid.Nil, false
+	}
+	return familyID, true
 }
 
 // CreateAccountRequestBody represents the JSON payload to create an account.
@@ -62,23 +99,23 @@ type CreateAccountRequestBody struct {
 
 // HandleCreateAccount creates a new account for the authenticated family.
 func (h *Handler) HandleCreateAccount(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, currentUserID, role, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
 
-	currentUserID, _ := auth.UserIDFromContext(r.Context())
-
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var body CreateAccountRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &body); err != nil {
+		handleError(w, r, err)
 		return
 	}
 
 	ownerID := currentUserID
 	if body.OwnerUserID != nil && *body.OwnerUserID != uuid.Nil {
+		if *body.OwnerUserID != currentUserID && role != auth.RoleOwner {
+			httpx.WriteAPIError(w, r, httpx.Forbidden("only family owners can create accounts attributed to another family member"))
+			return
+		}
 		ownerID = *body.OwnerUserID
 	}
 
@@ -94,28 +131,36 @@ func (h *Handler) HandleCreateAccount(w http.ResponseWriter, r *http.Request) {
 
 	acc, err := h.service.CreateAccount(r.Context(), familyID, params)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(acc)
+	httpx.WriteJSON(w, http.StatusCreated, acc)
 }
 
 // HandleListAccounts lists accounts for the authenticated family.
 func (h *Handler) HandleListAccounts(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, ok := requireFamilyReadRole(w, r)
+	if !ok {
 		return
 	}
 
-	includeArchived := r.URL.Query().Get("include_archived") == "true"
+	includeArchived := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("include_archived")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidFilter, "invalid include_archived parameter", httpx.FieldError{
+				Name:   "include_archived",
+				Reason: "must be true or false",
+			}))
+			return
+		}
+		includeArchived = parsed
+	}
 
 	accounts, err := h.service.ListAccounts(r.Context(), familyID, includeArchived)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -123,84 +168,83 @@ func (h *Handler) HandleListAccounts(w http.ResponseWriter, r *http.Request) {
 		accounts = []Account{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(accounts)
+	httpx.WriteJSON(w, http.StatusOK, accounts)
 }
 
 // HandleGetAccount retrieves an account by ID.
 func (h *Handler) HandleGetAccount(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, ok := requireFamilyReadRole(w, r)
+	if !ok {
 		return
 	}
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	acc, err := h.service.GetAccount(r.Context(), familyID, accountID)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(acc)
+	httpx.WriteJSON(w, http.StatusOK, acc)
 }
 
 // HandleUpdateAccount updates mutable fields of an account.
 func (h *Handler) HandleUpdateAccount(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, _, _, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var params UpdateAccountParams
-	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &params); err != nil {
+		handleError(w, r, err)
 		return
 	}
 
 	acc, err := h.service.UpdateAccount(r.Context(), familyID, accountID, params)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(acc)
+	httpx.WriteJSON(w, http.StatusOK, acc)
 }
 
 // HandleArchiveAccount marks an account as archived.
 func (h *Handler) HandleArchiveAccount(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, _, _, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	if err := h.service.ArchiveAccount(r.Context(), familyID, accountID); err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -209,27 +253,27 @@ func (h *Handler) HandleArchiveAccount(w http.ResponseWriter, r *http.Request) {
 
 // HandleGetAccountBalance retrieves the balance breakdown for an account.
 func (h *Handler) HandleGetAccountBalance(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, ok := requireFamilyReadRole(w, r)
+	if !ok {
 		return
 	}
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	balance, err := h.service.GetBalance(r.Context(), familyID, accountID)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(balance)
+	httpx.WriteJSON(w, http.StatusOK, balance)
 }
 
 // CreateCardRequestBody represents the JSON payload to create a card.
@@ -245,29 +289,32 @@ type CreateCardRequestBody struct {
 
 // HandleCreateCard creates a new card linked to an account.
 func (h *Handler) HandleCreateCard(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, currentUserID, role, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
-
-	currentUserID, _ := auth.UserIDFromContext(r.Context())
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var body CreateCardRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &body); err != nil {
+		handleError(w, r, err)
 		return
 	}
 
 	ownerID := currentUserID
 	if body.OwnerUserID != nil && *body.OwnerUserID != uuid.Nil {
+		if *body.OwnerUserID != currentUserID && role != auth.RoleOwner {
+			httpx.WriteAPIError(w, r, httpx.Forbidden("only family owners can create cards attributed to another family member"))
+			return
+		}
 		ownerID = *body.OwnerUserID
 	}
 
@@ -284,32 +331,32 @@ func (h *Handler) HandleCreateCard(w http.ResponseWriter, r *http.Request) {
 
 	card, err := h.service.CreateCard(r.Context(), familyID, params)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(card)
+	httpx.WriteJSON(w, http.StatusCreated, card)
 }
 
 // HandleListAccountCards lists cards linked to an account.
 func (h *Handler) HandleListAccountCards(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, ok := requireFamilyReadRole(w, r)
+	if !ok {
 		return
 	}
 
 	accountID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid account UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid account UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	cards, err := h.service.ListCards(r.Context(), familyID, accountID)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -317,84 +364,83 @@ func (h *Handler) HandleListAccountCards(w http.ResponseWriter, r *http.Request)
 		cards = []Card{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(cards)
+	httpx.WriteJSON(w, http.StatusOK, cards)
 }
 
 // HandleGetCard retrieves a single card by ID.
 func (h *Handler) HandleGetCard(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, ok := requireFamilyReadRole(w, r)
+	if !ok {
 		return
 	}
 
 	cardID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid card UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid card UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	card, err := h.service.GetCard(r.Context(), familyID, cardID)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(card)
+	httpx.WriteJSON(w, http.StatusOK, card)
 }
 
 // HandleUpdateCard updates editable card attributes.
 func (h *Handler) HandleUpdateCard(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, _, _, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
 
 	cardID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid card UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid card UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var params UpdateCardParams
-	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &params); err != nil {
+		handleError(w, r, err)
 		return
 	}
 
 	card, err := h.service.UpdateCard(r.Context(), familyID, cardID, params)
 	if err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(card)
+	httpx.WriteJSON(w, http.StatusOK, card)
 }
 
 // HandleCloseCard transitions a card to CLOSED status.
 func (h *Handler) HandleCloseCard(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
-	if !ok || familyID == uuid.Nil {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "missing or invalid tenant family context")
+	familyID, _, _, ok := requireFamilyAndWriteRole(w, r)
+	if !ok {
 		return
 	}
 
 	cardID, err := extractUUID(r, "id")
 	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid card UUID format")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid card UUID format", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	if err := h.service.CloseCard(r.Context(), familyID, cardID); err != nil {
-		handleError(w, err)
+		handleError(w, r, err)
 		return
 	}
 
@@ -402,54 +448,63 @@ func (h *Handler) HandleCloseCard(w http.ResponseWriter, r *http.Request) {
 }
 
 func extractUUID(r *http.Request, paramName string) (uuid.UUID, error) {
-	val := r.PathValue(paramName)
+	val := strings.TrimSpace(r.PathValue(paramName))
 	if val == "" {
-		// Fallback for custom routing setups
+		// Fallback for direct handler invocation in unit tests
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		if len(parts) > 0 {
 			val = parts[len(parts)-1]
-			// If ends in sub-resource like /balance or /archive or /cards
 			if (val == "balance" || val == "archive" || val == "cards" || val == "close") && len(parts) > 1 {
 				val = parts[len(parts)-2]
 			}
 		}
 	}
-	return uuid.Parse(val)
+	id, err := uuid.Parse(val)
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, errors.New("invalid non-nil UUID")
+	}
+	return id, nil
 }
 
-func handleError(w http.ResponseWriter, err error) {
+func handleError(w http.ResponseWriter, r *http.Request, err error) {
+	var apiErr *httpx.APIError
+	if errors.As(err, &apiErr) {
+		httpx.WriteAPIError(w, r, apiErr)
+		return
+	}
+
 	switch {
 	case errors.Is(err, ErrUnauthorized):
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", err.Error())
-	case errors.Is(err, ErrAccountNotFound), errors.Is(err, ErrCardNotFound):
-		writeJSONProblem(w, http.StatusNotFound, "Not Found", err.Error())
-	case errors.Is(err, ErrAccountArchived), errors.Is(err, ErrCardClosed):
-		writeJSONProblem(w, http.StatusConflict, "Conflict", err.Error())
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("unauthorized family operation"))
+	case errors.Is(err, ErrAccountNotFound):
+		httpx.WriteAPIError(w, r, httpx.NotFound("account not found"))
+	case errors.Is(err, ErrCardNotFound):
+		httpx.WriteAPIError(w, r, httpx.NotFound("card not found"))
+	case errors.Is(err, ErrAccountArchived):
+		httpx.WriteAPIError(w, r, httpx.Conflict("account is archived"))
+	case errors.Is(err, ErrCardClosed):
+		httpx.WriteAPIError(w, r, httpx.Conflict("card is closed"))
 	case errors.Is(err, ErrHasFinancialHistory):
-		writeJSONProblem(w, http.StatusConflict, "Conflict", err.Error())
-	case errors.Is(err, ErrInvalidAccountName),
-		errors.Is(err, ErrInvalidAccountType),
-		errors.Is(err, ErrInvalidCardName),
-		errors.Is(err, ErrInvalidCardStatus),
-		errors.Is(err, ErrInvalidPaymentSystem),
-		errors.Is(err, ErrInvalidMaskedPAN),
-		errors.Is(err, ErrInvalidOwner),
-		errors.Is(err, ErrCurrencyMismatch),
-		errors.Is(err, domain.ErrInvalidCurrency),
-		errors.Is(err, domain.ErrUnsupportedCurrency):
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", err.Error())
+		httpx.WriteAPIError(w, r, httpx.Conflict("operation is not allowed on an entity with financial history"))
+	case errors.Is(err, ErrInvalidAccountName):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid account name", httpx.FieldError{Name: "name", Reason: "must be 1 to 100 characters"}))
+	case errors.Is(err, ErrInvalidAccountType):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid account type", httpx.FieldError{Name: "type", Reason: "unsupported account type"}))
+	case errors.Is(err, ErrInvalidCardName):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid card display name", httpx.FieldError{Name: "display_name", Reason: "must not be empty"}))
+	case errors.Is(err, ErrInvalidCardStatus):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid card status", httpx.FieldError{Name: "status", Reason: "must be ACTIVE, BLOCKED, or CLOSED"}))
+	case errors.Is(err, ErrInvalidPaymentSystem):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid payment system", httpx.FieldError{Name: "payment_system", Reason: "must be MIR, VISA, MASTERCARD, or OTHER"}))
+	case errors.Is(err, ErrInvalidMaskedPAN):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid masked PAN format", httpx.FieldError{Name: "masked_pan", Reason: "must be masked (e.g. *1234) and never a full card number"}))
+	case errors.Is(err, ErrInvalidOwner), errors.Is(err, ErrCrossFamilyReference):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "owner must be an active member of the family", httpx.FieldError{Name: "owner_user_id", Reason: "must reference an active family member"}))
+	case errors.Is(err, ErrCurrencyMismatch):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "currency mismatch between account and transaction"))
+	case errors.Is(err, domain.ErrInvalidCurrency), errors.Is(err, domain.ErrUnsupportedCurrency):
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid or unsupported ISO 4217 currency code", httpx.FieldError{Name: "currency", Reason: "must be a supported 3-letter ISO 4217 code"}))
 	default:
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "an unexpected error occurred")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 	}
-}
-
-func writeJSONProblem(w http.ResponseWriter, status int, title, detail string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"type":   "about:blank",
-		"title":  title,
-		"status": status,
-		"detail": detail,
-	})
 }

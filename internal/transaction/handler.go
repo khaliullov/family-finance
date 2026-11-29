@@ -1,12 +1,12 @@
 package transaction
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/khaliullov/family-finance/internal/api/httpx"
 	"github.com/khaliullov/family-finance/internal/auth"
 	"github.com/khaliullov/family-finance/internal/connector"
 	"github.com/khaliullov/family-finance/internal/crypto"
@@ -94,36 +95,118 @@ func (h *Handler) getValidator() *Validator {
 }
 
 // RegisterRoutes registers connection endpoints on the provided ServeMux.
+// Read routes allow owner, partner, and viewer; write/state-changing routes strictly require owner or partner.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, authMw func(http.Handler) http.Handler) {
-	// Web UI endpoints (accessible directly in web browser)
+	// Static embedded diagnostic Web UI shell (contains no user data or secrets; requires client Bearer token for API calls)
 	mux.Handle("GET /web/connections", http.HandlerFunc(h.HandleServeUI))
 	mux.Handle("GET /connections/ui", http.HandlerFunc(h.HandleServeUI))
 	mux.Handle("GET /api/v1/connections/ui", http.HandlerFunc(h.HandleServeUI))
 
+	readGuard := func(fn http.HandlerFunc) http.Handler {
+		return authMw(auth.RequireReadRole(fn))
+	}
+	writeGuard := func(fn http.HandlerFunc) http.Handler {
+		return authMw(auth.RequireWriteRole(fn))
+	}
+
 	register := func(prefix string) {
-		mux.Handle("GET "+prefix+"/connections/providers", authMw(http.HandlerFunc(h.HandleListProviders)))
-		mux.Handle("GET "+prefix+"/connections", authMw(http.HandlerFunc(h.HandleListConnections)))
-		mux.Handle("POST "+prefix+"/connections", authMw(http.HandlerFunc(h.HandleCreateConnection)))
-		mux.Handle("GET "+prefix+"/connections/{id}", authMw(http.HandlerFunc(h.HandleGetConnection)))
-		mux.Handle("DELETE "+prefix+"/connections/{id}", authMw(http.HandlerFunc(h.HandleDisconnectConnection)))
+		mux.Handle("GET "+prefix+"/connections/providers", readGuard(h.HandleListProviders))
+		mux.Handle("GET "+prefix+"/connections", readGuard(h.HandleListConnections))
+		mux.Handle("POST "+prefix+"/connections", writeGuard(h.HandleCreateConnection))
+		mux.Handle("GET "+prefix+"/connections/{id}", readGuard(h.HandleGetConnection))
+		mux.Handle("DELETE "+prefix+"/connections/{id}", writeGuard(h.HandleDisconnectConnection))
 
-		mux.Handle("POST "+prefix+"/connections/{id}/auth/start", authMw(http.HandlerFunc(h.HandleAuthStart)))
-		mux.Handle("GET "+prefix+"/connections/{id}/auth/status", authMw(http.HandlerFunc(h.HandleAuthStatus)))
-		mux.Handle("POST "+prefix+"/connections/{id}/auth/session", authMw(http.HandlerFunc(h.HandleAuthSession)))
-		mux.Handle("POST "+prefix+"/connections/{id}/auth/cancel", authMw(http.HandlerFunc(h.HandleAuthCancel)))
+		mux.Handle("POST "+prefix+"/connections/{id}/auth/start", writeGuard(h.HandleAuthStart))
+		mux.Handle("GET "+prefix+"/connections/{id}/auth/status", readGuard(h.HandleAuthStatus))
+		mux.Handle("POST "+prefix+"/connections/{id}/auth/session", writeGuard(h.HandleAuthSession))
+		mux.Handle("POST "+prefix+"/connections/{id}/auth/cancel", writeGuard(h.HandleAuthCancel))
 
-		mux.Handle("POST "+prefix+"/connections/{id}/validate", authMw(http.HandlerFunc(h.HandleTriggerValidation)))
-		mux.Handle("GET "+prefix+"/connections/{id}/validation/status", authMw(http.HandlerFunc(h.HandleValidationStatus)))
-		mux.Handle("GET "+prefix+"/connections/{id}/validation/reports", authMw(http.HandlerFunc(h.HandleListValidationReports)))
-		mux.Handle("GET "+prefix+"/connections/{id}/validation/reports/{report_id}", authMw(http.HandlerFunc(h.HandleGetValidationReport)))
+		mux.Handle("POST "+prefix+"/connections/{id}/validate", writeGuard(h.HandleTriggerValidation))
+		mux.Handle("GET "+prefix+"/connections/{id}/validation/status", readGuard(h.HandleValidationStatus))
+		mux.Handle("GET "+prefix+"/connections/{id}/validation/reports", readGuard(h.HandleListValidationReports))
+		mux.Handle("GET "+prefix+"/connections/{id}/validation/reports/{report_id}", readGuard(h.HandleGetValidationReport))
 
-		mux.Handle("POST "+prefix+"/connections/{id}/reconnect", authMw(http.HandlerFunc(h.HandleReconnect)))
-		mux.Handle("POST "+prefix+"/connections/{id}/approve-initial-import", authMw(http.HandlerFunc(h.HandleApproveInitialImport)))
-		mux.Handle("POST "+prefix+"/connections/{id}/sync", authMw(http.HandlerFunc(h.HandleTriggerSync)))
+		mux.Handle("POST "+prefix+"/connections/{id}/reconnect", writeGuard(h.HandleReconnect))
+		mux.Handle("POST "+prefix+"/connections/{id}/approve-initial-import", writeGuard(h.HandleApproveInitialImport))
+		mux.Handle("POST "+prefix+"/connections/{id}/sync", writeGuard(h.HandleTriggerSync))
 	}
 
 	register("/api/v1")
 	register("")
+}
+
+func requireConnReadContext(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	if !ok || familyID == uuid.Nil {
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("missing active family context"))
+		return uuid.Nil, false
+	}
+	role, hasRole := auth.RoleFromContext(r.Context())
+	if !hasRole || !auth.HasAllowedRole(role, auth.RoleOwner, auth.RolePartner, auth.RoleViewer) {
+		httpx.WriteAPIError(w, r, httpx.Forbidden("insufficient family role permissions for this operation"))
+		return uuid.Nil, false
+	}
+	return familyID, true
+}
+
+func requireConnWriteContext(w http.ResponseWriter, r *http.Request) (uuid.UUID, uuid.UUID, bool) {
+	familyID, okFam := auth.FamilyIDFromContext(r.Context())
+	userID, okUser := auth.UserIDFromContext(r.Context())
+	if !okFam || !okUser || familyID == uuid.Nil || userID == uuid.Nil {
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("missing authenticated user or family context"))
+		return uuid.Nil, uuid.Nil, false
+	}
+	role, hasRole := auth.RoleFromContext(r.Context())
+	if !hasRole || !auth.HasAllowedRole(role, auth.RoleOwner, auth.RolePartner) {
+		httpx.WriteAPIError(w, r, httpx.Forbidden("insufficient family role permissions for this operation"))
+		return uuid.Nil, uuid.Nil, false
+	}
+	return familyID, userID, true
+}
+
+func writeConnError(w http.ResponseWriter, r *http.Request, err error) {
+	var apiErr *httpx.APIError
+	if errors.As(err, &apiErr) {
+		httpx.WriteAPIError(w, r, apiErr)
+		return
+	}
+
+	switch {
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, ErrConnectionNotFound):
+		httpx.WriteAPIError(w, r, httpx.NotFound("bank connection not found"))
+	case errors.Is(err, ErrInvalidStateTransition):
+		httpx.WriteAPIError(w, r, httpx.Conflict("invalid bank connection state transition"))
+	case errors.Is(err, ErrConnectionDisconnected), errors.Is(err, ErrSyncGateConnectionDisconnected):
+		httpx.WriteAPIError(w, r, httpx.Conflict("bank connection is disconnected and cannot be reactivated"))
+	case errors.Is(err, ErrConcurrentModification):
+		httpx.WriteAPIError(w, r, httpx.Conflict("bank connection state changed concurrently; please retry"))
+	case errors.Is(err, ErrSyncGateInitialImportNotApproved):
+		httpx.WriteAPIError(w, r, httpx.Conflict("initial financial import requires explicit user approval before execution"))
+	case errors.Is(err, ErrSyncGateValidationRequired):
+		httpx.WriteAPIError(w, r, httpx.Conflict("initial bank validation must pass before this operation"))
+	case errors.Is(err, ErrSyncGateValidationStale):
+		httpx.WriteAPIError(w, r, httpx.Conflict("validation report is stale for current session or credentials"))
+	case errors.Is(err, ErrSyncGateValidationFailed):
+		httpx.WriteAPIError(w, r, httpx.Conflict("financial synchronization blocked because validation failed"))
+	case errors.Is(err, ErrSyncGateCredentialsMissing):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection credentials are missing; authentication required"))
+	case errors.Is(err, ErrSyncGateAuthExpired), errors.Is(err, ErrReauthRequired):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection authentication expired; reauthentication required"))
+	case errors.Is(err, ErrSyncGateMissingCredentialHash), errors.Is(err, ErrSyncGateMissingReportHash), errors.Is(err, ErrSyncGateInvalidCredentialHash):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection credential integrity verification failed"))
+	case errors.Is(err, ErrSyncGateActiveValidationConflict):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection is currently undergoing validation"))
+	case errors.Is(err, ErrSyncGateActiveSyncConflict), errors.Is(err, ErrSyncAlreadyRunning):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection is currently undergoing synchronization"))
+	case errors.Is(err, ErrSyncGateProductionUnsupported):
+		httpx.WriteAPIError(w, r, httpx.Forbidden("provider is not permitted for production financial synchronization"))
+	case errors.Is(err, ErrSyncGateInvalidState), errors.Is(err, ErrInitialImportApprovalStale):
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection lifecycle state does not permit this operation"))
+	case errors.Is(err, ErrMismatchedTenantContext):
+		httpx.WriteAPIError(w, r, httpx.Forbidden("operation violates tenant isolation boundary"))
+	default:
+		httpx.WriteAPIError(w, r, httpx.InternalError())
+	}
 }
 
 // ProviderInfo describes a supported banking connector provider.
@@ -139,6 +222,10 @@ type ProviderInfo struct {
 
 // HandleListProviders returns the catalog of supported bank connector providers.
 func (h *Handler) HandleListProviders(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireConnReadContext(w, r); !ok {
+		return
+	}
+
 	providers := []ProviderInfo{
 		{
 			Code:                 "tbank_personal",
@@ -160,9 +247,7 @@ func (h *Handler) HandleListProviders(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(providers)
+	httpx.WriteJSON(w, http.StatusOK, providers)
 }
 
 // ConnectionResponse represents a bank connection summary.
@@ -183,9 +268,8 @@ type ConnectionResponse struct {
 
 // HandleListConnections lists all connections for the family.
 func (h *Handler) HandleListConnections(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
@@ -220,7 +304,7 @@ func (h *Handler) HandleListConnections(w http.ResponseWriter, r *http.Request) 
 	})
 
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to list bank connections")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
@@ -228,9 +312,7 @@ func (h *Handler) HandleListConnections(w http.ResponseWriter, r *http.Request) 
 		connections = []ConnectionResponse{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(connections)
+	httpx.WriteJSON(w, http.StatusOK, connections)
 }
 
 // CreateConnectionRequest holds data to register a new bank connection.
@@ -241,27 +323,28 @@ type CreateConnectionRequest struct {
 
 // HandleCreateConnection registers a new bank connection for the family.
 func (h *Handler) HandleCreateConnection(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
-		return
-	}
-	userID, ok := auth.UserIDFromContext(r.Context())
-	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active user context")
 		return
 	}
 
 	var reqBody CreateConnectionRequest
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &reqBody); err != nil {
+		writeConnError(w, r, err)
 		return
 	}
 
 	provider := strings.TrimSpace(reqBody.Provider)
 	name := strings.TrimSpace(reqBody.Name)
 	if provider == "" || name == "" {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "provider and name are mandatory")
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "provider and name are mandatory"))
+		return
+	}
+	if len(name) > 100 {
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "connection name cannot exceed 100 characters", httpx.FieldError{
+			Name:   "name",
+			Reason: "must be 1 to 100 characters",
+		}))
 		return
 	}
 
@@ -270,7 +353,10 @@ func (h *Handler) HandleCreateConnection(w http.ResponseWriter, r *http.Request)
 	case "tbank_personal", "tbank", "fixture":
 		// valid supported provider
 	default:
-		writeProblem(w, http.StatusBadRequest, "Bad Request", fmt.Sprintf("Unsupported provider code: %s", provider))
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "unsupported provider code", httpx.FieldError{
+			Name:   "provider",
+			Reason: "must be one of: tbank_personal, tbank, fixture",
+		}))
 		return
 	}
 
@@ -278,7 +364,7 @@ func (h *Handler) HandleCreateConnection(w http.ResponseWriter, r *http.Request)
 	initialStatus := ConnectionStateCreated
 	now := time.Now().UTC()
 
-	err := database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err := database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(r.Context(), `
 			INSERT INTO public.bank_connections (
 				id, family_id, authorized_by_user_id, provider, name, status, created_at, updated_at
@@ -289,13 +375,11 @@ func (h *Handler) HandleCreateConnection(w http.ResponseWriter, r *http.Request)
 		return err
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to create connection")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(ConnectionResponse{
+	httpx.WriteJSON(w, http.StatusCreated, ConnectionResponse{
 		ID:        newID,
 		Provider:  provider,
 		Name:      name,
@@ -307,15 +391,14 @@ func (h *Handler) HandleCreateConnection(w http.ResponseWriter, r *http.Request)
 
 // HandleGetConnection retrieves details for a single bank connection.
 func (h *Handler) HandleGetConnection(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -334,17 +417,11 @@ func (h *Handler) HandleGetConnection(w http.ResponseWriter, r *http.Request) {
 		)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to query connection")
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(c)
+	httpx.WriteJSON(w, http.StatusOK, c)
 }
 
 // RecordAuditEvent logs a structured, non-repudiation audit event to public.audit_logs.
@@ -369,21 +446,19 @@ func RecordAuditEvent(ctx context.Context, tx pgx.Tx, familyID uuid.UUID, userID
 
 // HandleDisconnectConnection transitions the connection to disconnected and clears credentials.
 func (h *Handler) HandleDisconnectConnection(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
-	userID, _ := auth.UserIDFromContext(r.Context())
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
 	var currentStatus string
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(r.Context(), `
 			SELECT status FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
@@ -422,28 +497,18 @@ func (h *Handler) HandleDisconnectConnection(w http.ResponseWriter, r *http.Requ
 			WHERE family_id = $1 AND bank_connection_id = $2 AND invalidated_at IS NULL AND consumed_at IS NULL
 		`, familyID, connID)
 
-		var uidPtr *uuid.UUID
-		if userID != uuid.Nil {
-			uidPtr = &userID
-		}
-		_ = RecordAuditEvent(r.Context(), tx, familyID, uidPtr, "bank_connection", connID,
+		_ = RecordAuditEvent(r.Context(), tx, familyID, &userID, "bank_connection", connID,
 			"connection_disconnected", map[string]any{"previous_status": currentStatus}, map[string]any{"status": ConnectionStateDisconnected})
 
 		return nil
 	})
 
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusBadRequest, "Bad Request", fmt.Sprintf("Failed to disconnect: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"id":     connID,
 		"status": ConnectionStateDisconnected,
 	})
@@ -451,21 +516,19 @@ func (h *Handler) HandleDisconnectConnection(w http.ResponseWriter, r *http.Requ
 
 // HandleAuthStart transitions connection to authenticating and provides instructions.
 func (h *Handler) HandleAuthStart(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
-	userID, _ := auth.UserIDFromContext(r.Context())
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
 	var provider, currentStatus string
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(r.Context(), `
 			SELECT provider, status FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
@@ -476,7 +539,7 @@ func (h *Handler) HandleAuthStart(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if currentStatus == ConnectionStateDisconnected {
-			return errors.New("disconnected connections are terminal and cannot be reconnected. Please create a new bank connection")
+			return ErrConnectionDisconnected
 		}
 
 		if err := ValidateStateTransition(currentStatus, ConnectionStateAuthenticating); err != nil {
@@ -512,28 +575,18 @@ func (h *Handler) HandleAuthStart(w http.ResponseWriter, r *http.Request) {
 			WHERE family_id = $1 AND bank_connection_id = $2 AND invalidated_at IS NULL AND consumed_at IS NULL
 		`, familyID, connID)
 
-		var uidPtr *uuid.UUID
-		if userID != uuid.Nil {
-			uidPtr = &userID
-		}
-		_ = RecordAuditEvent(r.Context(), tx, familyID, uidPtr, "bank_connection", connID,
+		_ = RecordAuditEvent(r.Context(), tx, familyID, &userID, "bank_connection", connID,
 			"authentication_attempt_started", nil, map[string]any{"provider": provider})
 
 		return nil
 	})
 
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Cannot start authentication: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id": connID,
 		"provider":      provider,
 		"status":        ConnectionStateAuthenticating,
@@ -544,15 +597,14 @@ func (h *Handler) HandleAuthStart(w http.ResponseWriter, r *http.Request) {
 
 // HandleAuthStatus checks the current authentication status of the connection.
 func (h *Handler) HandleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -567,19 +619,13 @@ func (h *Handler) HandleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		`, familyID, connID).Scan(&provider, &status, &lastAuth, &errMsg)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to query connection auth status")
+		writeConnError(w, r, err)
 		return
 	}
 
 	isAuthenticated := (status == ConnectionStateConnected || status == ConnectionStateValidationPassed || status == ConnectionStateActive)
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id":         connID,
 		"provider":              provider,
 		"status":                status,
@@ -598,16 +644,14 @@ type AuthSessionRequest struct {
 // HandleAuthSession handles connection activation for supported providers.
 // Raw browser cookies, bearer session tokens, and plaintext credential handoff are rejected.
 func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
-	userID, _ := auth.UserIDFromContext(r.Context())
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -619,16 +663,12 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 		`, familyID, connID).Scan(&provider, &currentStatus)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to query connection")
+		writeConnError(w, r, err)
 		return
 	}
 
 	if err := ValidateStateTransition(currentStatus, ConnectionStateConnected); err != nil {
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Cannot transition to connected: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -636,50 +676,63 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Malformed request body or payload exceeds size limit")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			httpx.WriteAPIError(w, r, httpx.PayloadTooLarge("request body exceeds maximum allowed size of 65536 bytes"))
+			return
+		}
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeBadRequest, "malformed request body"))
 		return
 	}
 
 	// Reject raw cookies, session tokens, or bearer credential material (P0)
-	if len(bodyBytes) > 0 {
+	trimmedBody := bytes.TrimSpace(bodyBytes)
+	if len(trimmedBody) > 0 {
 		var rawMap map[string]any
-		if err := json.Unmarshal(bodyBytes, &rawMap); err == nil {
+		if err := json.Unmarshal(trimmedBody, &rawMap); err == nil {
 			for k := range rawMap {
 				lowerKey := strings.ToLower(k)
 				if lowerKey == "cookies" || lowerKey == "session_data" || lowerKey == "credentials" ||
 					lowerKey == "psid" || lowerKey == "wses" || lowerKey == "sessionid" ||
 					lowerKey == "token" || lowerKey == "password" || lowerKey == "otp" {
-					writeProblem(w, http.StatusBadRequest, "Insecure Handoff Rejected",
-						"Insecure credential handoff rejected: bearer cookies and raw session tokens are not accepted by this API")
+					httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError,
+						"Insecure credential handoff rejected: bearer cookies and raw session tokens are not accepted by this API"))
 					return
 				}
 			}
 		}
-		lowerBody := strings.ToLower(string(bodyBytes))
+		lowerBody := strings.ToLower(string(trimmedBody))
 		if strings.Contains(lowerBody, "psid") || strings.Contains(lowerBody, "wses") || strings.Contains(lowerBody, "sessionid") {
-			writeProblem(w, http.StatusBadRequest, "Insecure Handoff Rejected",
-				"Insecure credential handoff rejected: bearer cookies and raw session tokens are not accepted by this API")
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError,
+				"Insecure credential handoff rejected: bearer cookies and raw session tokens are not accepted by this API"))
+			return
+		}
+
+		// Validate strict JSON structure for remaining permitted body fields
+		r.Body = io.NopCloser(bytes.NewReader(trimmedBody))
+		var sessionReq AuthSessionRequest
+		if err := httpx.DecodeStrictJSON(w, r, 64*1024, &sessionReq); err != nil {
+			writeConnError(w, r, err)
 			return
 		}
 	}
 
 	// For real retail bank providers where safe automated auth is not yet available, return 501 Not Implemented (P0)
 	if provider != "fixture" && provider != "mock" {
-		writeProblem(w, http.StatusNotImplemented, "Not Implemented",
-			fmt.Sprintf("Safe automated authentication for provider %q is not implemented. Direct manual browser cookie/session ingestion is prohibited for security.", provider))
+		httpx.WriteAPIError(w, r, httpx.NotImplemented(
+			"safe automated authentication for this provider is not implemented; manual browser cookie/session ingestion is prohibited"))
 		return
 	}
 
 	// Simulated / Fixture provider in non-production environments
 	if isProductionEnvironment() {
-		writeProblem(w, http.StatusForbidden, "Forbidden", "Simulated fixture authentication is strictly prohibited in production mode")
+		httpx.WriteAPIError(w, r, httpx.Forbidden("simulated fixture authentication is strictly prohibited in production mode"))
 		return
 	}
 
 	// Ensure absent or invalid encryption key fails closed (P0)
 	if len(h.cryptoKey) != 32 {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error",
-			"Cryptographic key not configured: cannot store credentials securely")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
@@ -687,7 +740,7 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 	fixturePayload := []byte(`{"simulated":true,"provider":"` + provider + `","issued_at":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)
 	enc, err := crypto.Encrypt(h.cryptoKey, fixturePayload)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to encrypt credentials")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 	encryptedCredentials := enc
@@ -699,7 +752,7 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 	// Update DB: atomically transition to connected via CAS
 	now := time.Now().UTC()
 	var casSuccess bool
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(), `
 			UPDATE public.bank_connections
 			SET status = $1,
@@ -732,27 +785,21 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 			WHERE family_id = $1 AND bank_connection_id = $2 AND invalidated_at IS NULL AND consumed_at IS NULL
 		`, familyID, connID)
 
-		var uidPtr *uuid.UUID
-		if userID != uuid.Nil {
-			uidPtr = &userID
-		}
-		_ = RecordAuditEvent(r.Context(), tx, familyID, uidPtr, "bank_connection", connID,
+		_ = RecordAuditEvent(r.Context(), tx, familyID, &userID, "bank_connection", connID,
 			"authentication_attempt_succeeded", nil, map[string]any{"provider": provider, "status": ConnectionStateConnected})
 
 		return nil
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to activate bank connection session")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 	if !casSuccess {
-		writeProblem(w, http.StatusConflict, "Conflict", "Authentication CAS failed: connection state changed concurrently")
+		httpx.WriteAPIError(w, r, httpx.Conflict("authentication CAS failed: connection state changed concurrently"))
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id": connID,
 		"status":        ConnectionStateConnected,
 		"message":       "Banking session successfully verified and activated",
@@ -761,21 +808,19 @@ func (h *Handler) HandleAuthSession(w http.ResponseWriter, r *http.Request) {
 
 // HandleAuthCancel cancels an ongoing authentication attempt and returns to created.
 func (h *Handler) HandleAuthCancel(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
-	userID, _ := auth.UserIDFromContext(r.Context())
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
 	var currentStatus string
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(r.Context(), `
 			SELECT status FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
@@ -811,7 +856,7 @@ func (h *Handler) HandleAuthCancel(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return errors.New("authentication cancel CAS failed: state is no longer authenticating")
+			return ErrConcurrentModification
 		}
 
 		// Invalidate active approvals
@@ -821,27 +866,17 @@ func (h *Handler) HandleAuthCancel(w http.ResponseWriter, r *http.Request) {
 			WHERE family_id = $1 AND bank_connection_id = $2 AND invalidated_at IS NULL AND consumed_at IS NULL
 		`, familyID, connID)
 
-		var uidPtr *uuid.UUID
-		if userID != uuid.Nil {
-			uidPtr = &userID
-		}
-		_ = RecordAuditEvent(r.Context(), tx, familyID, uidPtr, "bank_connection", connID,
+		_ = RecordAuditEvent(r.Context(), tx, familyID, &userID, "bank_connection", connID,
 			"authentication_attempt_cancelled", map[string]any{"previous_status": currentStatus}, map[string]any{"status": ConnectionStateCreated})
 
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Cannot cancel authentication: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id": connID,
 		"status":        ConnectionStateCreated,
 	})
@@ -849,15 +884,14 @@ func (h *Handler) HandleAuthCancel(w http.ResponseWriter, r *http.Request) {
 
 // HandleTriggerValidation triggers read-only validation of the bank connection.
 func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -869,37 +903,50 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 		`, familyID, connID).Scan(&currentStatus)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to query connection")
+		writeConnError(w, r, err)
 		return
 	}
 
 	if err := CanValidateConnection(currentStatus); err != nil {
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Cannot validate: %v", err))
+		if errors.Is(err, ErrConnectionDisconnected) || errors.Is(err, ErrReauthRequired) {
+			writeConnError(w, r, err)
+			return
+		}
+		httpx.WriteAPIError(w, r, httpx.Conflict("connection lifecycle state does not permit validation"))
 		return
 	}
 
-	// Check if synchronous execution was requested
-	isSync := r.URL.Query().Get("sync") == "true"
+	// Check if synchronous execution was requested (explicitly validate sync query flag)
+	isSync := false
+	if rawSync := strings.TrimSpace(r.URL.Query().Get("sync")); rawSync != "" {
+		switch strings.ToLower(rawSync) {
+		case "true":
+			isSync = true
+		case "false":
+			isSync = false
+		default:
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidFilter, "invalid sync query parameter", httpx.FieldError{
+				Name:   "sync",
+				Reason: "must be true or false",
+			}))
+			return
+		}
+	}
+
 	if isSync {
 		validator := h.getValidator()
 		report, err := validator.ValidateConnection(r.Context(), familyID, connID)
 		if err != nil {
-			writeProblem(w, http.StatusInternalServerError, "Internal Server Error", fmt.Sprintf("Validation failed: %v", err))
+			writeConnError(w, r, err)
 			return
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(report)
+		httpx.WriteJSON(w, http.StatusOK, report)
 		return
 	}
 
 	// Atomic CAS update: transition to validation_pending for asynchronous queue job
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(), `
 			UPDATE public.bank_connections
 			SET status = $1,
@@ -910,12 +957,12 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return errors.New("concurrent state modification")
+			return ErrConcurrentModification
 		}
 		return nil
 	})
 	if err != nil {
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Failed to initiate validation: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -924,13 +971,11 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 		ConnectionID: connID,
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to enqueue validation job")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusAccepted, map[string]any{
 		"job_id":        jobID,
 		"status":        ConnectionStateValidationPending,
 		"connection_id": connID,
@@ -939,15 +984,14 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 
 // HandleValidationStatus returns validation status and summary for a connection.
 func (h *Handler) HandleValidationStatus(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -965,17 +1009,11 @@ func (h *Handler) HandleValidationStatus(w http.ResponseWriter, r *http.Request)
 		`, familyID, connID).Scan(&status, &lastValidated, &lastValStatus, &lastReportID, &errMsg)
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to query validation status")
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id":             connID,
 		"status":                    status,
 		"last_validated_at":         lastValidated,
@@ -997,15 +1035,14 @@ type ValidationReportSummary struct {
 
 // HandleListValidationReports returns historical validation reports for a connection.
 func (h *Handler) HandleListValidationReports(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -1033,7 +1070,7 @@ func (h *Handler) HandleListValidationReports(w http.ResponseWriter, r *http.Req
 		return rows.Err()
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to list validation reports")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
@@ -1041,28 +1078,25 @@ func (h *Handler) HandleListValidationReports(w http.ResponseWriter, r *http.Req
 		reports = []ValidationReportSummary{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(reports)
+	httpx.WriteJSON(w, http.StatusOK, reports)
 }
 
 // HandleGetValidationReport retrieves the full detailed report JSON payload.
 func (h *Handler) HandleGetValidationReport(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, ok := requireConnReadContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
-	reportID, err := uuid.Parse(r.PathValue("report_id"))
+	reportID, err := httpx.ParsePathUUID(r, "report_id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid report ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
@@ -1076,44 +1110,44 @@ func (h *Handler) HandleGetValidationReport(w http.ResponseWriter, r *http.Reque
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Validation report not found")
+			httpx.WriteAPIError(w, r, httpx.NotFound("validation report not found"))
 			return
 		}
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to retrieve validation report")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(payload)
 }
 
 // HandleReconnect initiates reauthentication for an expired or failed connection.
 func (h *Handler) HandleReconnect(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
 	var currentStatus, provider string
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		err := tx.QueryRow(r.Context(), `
 			SELECT provider, status FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
+			FOR UPDATE
 		`, familyID, connID).Scan(&provider, &currentStatus)
 		if err != nil {
 			return err
 		}
 
 		if currentStatus == ConnectionStateDisconnected {
-			return errors.New("disconnected connections are terminal and cannot be reconnected. Please create a new bank connection")
+			return ErrConnectionDisconnected
 		}
 
 		if err := ValidateStateTransition(currentStatus, ConnectionStateAuthenticating); err != nil {
@@ -1151,17 +1185,11 @@ func (h *Handler) HandleReconnect(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusConflict, "Conflict", fmt.Sprintf("Cannot reconnect: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"connection_id": connID,
 		"provider":      provider,
 		"status":        ConnectionStateAuthenticating,
@@ -1172,25 +1200,19 @@ func (h *Handler) HandleReconnect(w http.ResponseWriter, r *http.Request) {
 
 // HandleApproveInitialImport explicitly authorizes initial financial import for a validated connection.
 func (h *Handler) HandleApproveInitialImport(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, userID, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
-		return
-	}
-	userID, ok := auth.UserIDFromContext(r.Context())
-	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active user context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
 		return
 	}
 
 	var approval InitialImportApproval
-	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		var conn BankConnectionEntity
 		var credHash, lastValStatus *string
 		var lastValReportID *uuid.UUID
@@ -1217,7 +1239,7 @@ func (h *Handler) HandleApproveInitialImport(w http.ResponseWriter, r *http.Requ
 			return ErrSyncGateConnectionDisconnected
 		}
 		if conn.Status != ConnectionStateValidationPassed && initialImportCompletedAt == nil {
-			return fmt.Errorf("connection must be in validation_passed state to approve initial import (current: %s)", conn.Status)
+			return ErrSyncGateInvalidState
 		}
 		if lastValReportID == nil || lastValStatus == nil || *lastValStatus != string(ValidationResultPassed) {
 			return ErrSyncGateValidationRequired
@@ -1290,17 +1312,11 @@ func (h *Handler) HandleApproveInitialImport(w http.ResponseWriter, r *http.Requ
 	})
 
 	if err != nil {
-		if errors.Is(err, ErrConnectionNotFound) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		writeProblem(w, http.StatusConflict, "Approval Conflict", fmt.Sprintf("Cannot approve initial import: %v", err))
+		writeConnError(w, r, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(approval)
+	httpx.WriteJSON(w, http.StatusOK, approval)
 }
 
 // TriggerSyncRequestBody is the optional JSON payload for triggering sync.
@@ -1318,15 +1334,28 @@ type SyncJobResponse struct {
 
 // HandleTriggerSync enqueues an asynchronous bank synchronization job.
 func (h *Handler) HandleTriggerSync(w http.ResponseWriter, r *http.Request) {
-	familyID, ok := auth.FamilyIDFromContext(r.Context())
+	familyID, _, ok := requireConnWriteContext(w, r)
 	if !ok {
-		writeProblem(w, http.StatusUnauthorized, "Unauthorized", "Missing active family context")
 		return
 	}
 
-	connID, err := uuid.Parse(r.PathValue("id"))
+	connID, err := httpx.ParsePathUUID(r, "id")
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, "Bad Request", "Invalid connection ID format")
+		writeConnError(w, r, err)
+		return
+	}
+
+	var reqBody TriggerSyncRequestBody
+	if err := httpx.DecodeOptionalStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &reqBody); err != nil {
+		writeConnError(w, r, err)
+		return
+	}
+
+	if reqBody.LookbackDays < 0 || reqBody.LookbackDays > 365 {
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "lookback_days must be between 0 and 365", httpx.FieldError{
+			Name:   "lookback_days",
+			Reason: "must be between 0 and 365",
+		}))
 		return
 	}
 
@@ -1334,21 +1363,8 @@ func (h *Handler) HandleTriggerSync(w http.ResponseWriter, r *http.Request) {
 	gate := h.getSyncGate()
 	_, _, err = gate.VerifyCanSync(r.Context(), familyID, connID)
 	if err != nil {
-		if errors.Is(err, ErrConnectionNotFound) {
-			writeProblem(w, http.StatusNotFound, "Not Found", "Bank connection not found")
-			return
-		}
-		if errors.Is(err, ErrSyncGateInitialImportNotApproved) {
-			writeProblem(w, http.StatusConflict, "Initial Import Approval Required", "Initial financial import requires explicit user approval before execution")
-			return
-		}
-		writeProblem(w, http.StatusConflict, "Sync Gate Blocked", fmt.Sprintf("Financial synchronization blocked by safety gate: %v", err))
+		writeConnError(w, r, err)
 		return
-	}
-
-	var reqBody TriggerSyncRequestBody
-	if r.Body != nil && r.ContentLength > 0 {
-		_ = json.NewDecoder(r.Body).Decode(&reqBody)
 	}
 
 	lookbackDays := reqBody.LookbackDays
@@ -1365,24 +1381,12 @@ func (h *Handler) HandleTriggerSync(w http.ResponseWriter, r *http.Request) {
 
 	jobID, err := queue.EnqueueSyncJob(r.Context(), h.pool, familyID, payload)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "Internal Server Error", "Failed to enqueue synchronization job")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(SyncJobResponse{
+	httpx.WriteJSON(w, http.StatusAccepted, SyncJobResponse{
 		JobID:  jobID,
 		Status: "enqueued",
-	})
-}
-
-func writeProblem(w http.ResponseWriter, status int, title, detail string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status": status,
-		"title":  title,
-		"detail": detail,
 	})
 }

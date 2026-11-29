@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -9,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/khaliullov/family-finance/internal/api/httpx"
 )
 
 type Handler struct {
@@ -50,9 +50,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, authMw func(http.Handler) h
 		mux.HandleFunc("POST "+prefix+"/refresh", h.HandleRefresh)
 		mux.HandleFunc("POST "+prefix+"/logout", h.HandleLogout)
 
-		mux.Handle("GET "+prefix+"/me", authMw(http.HandlerFunc(h.HandleGetMe)))
-		mux.Handle("GET "+prefix+"/sessions", authMw(http.HandlerFunc(h.HandleListSessions)))
-		mux.Handle("DELETE "+prefix+"/sessions/{id}", authMw(http.HandlerFunc(h.HandleRevokeSession)))
+		// Authenticated user self-service endpoints (owner, partner, viewer)
+		mux.Handle("GET "+prefix+"/me", authMw(RequireReadRole(http.HandlerFunc(h.HandleGetMe))))
+		mux.Handle("GET "+prefix+"/sessions", authMw(RequireReadRole(http.HandlerFunc(h.HandleListSessions))))
+		mux.Handle("DELETE "+prefix+"/sessions/{id}", authMw(RequireReadRole(http.HandlerFunc(h.HandleRevokeSession))))
 	}
 
 	register("/api/v1/auth")
@@ -61,7 +62,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, authMw func(http.Handler) h
 
 func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only POST is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only POST is supported"))
 		return
 	}
 
@@ -70,14 +71,13 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// Rate limit registration by IP
 	if allowed, retryAfter := h.limiter.Allow(r.Context(), "register:ip:"+ip, h.rateLimits.RegisterPerIPLimit, h.rateLimits.RegisterPerIPWindow); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-		writeJSONProblem(w, http.StatusTooManyRequests, "Too Many Requests", "registration rate limit exceeded; please try again later")
+		httpx.WriteAPIError(w, r, httpx.TooManyRequests("registration rate limit exceeded; please try again later"))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var req RegisterRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &req); err != nil {
+		writeDecodeOrAPIError(w, r, err)
 		return
 	}
 
@@ -85,29 +85,29 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.service.Register(r.Context(), req, ua, ip)
 	if err != nil {
-		if errors.Is(err, ErrEmailAlreadyExists) {
-			writeJSONProblem(w, http.StatusConflict, "Conflict", "email is already registered")
-			return
+		switch {
+		case errors.Is(err, ErrEmailAlreadyExists):
+			httpx.WriteAPIError(w, r, httpx.Conflict("email is already registered"))
+		case errors.Is(err, ErrInvalidEmail):
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "invalid email address", httpx.FieldError{Name: "email", Reason: "must be a valid email address"}))
+		case errors.Is(err, ErrPasswordTooShort):
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "password must be at least 10 characters long", httpx.FieldError{Name: "password", Reason: "must be between 10 and 128 characters"}))
+		case errors.Is(err, ErrPasswordTooLong):
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "password cannot exceed 128 characters", httpx.FieldError{Name: "password", Reason: "must be between 10 and 128 characters"}))
+		case errors.Is(err, ErrMissingRequiredField):
+			httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeValidationError, "missing required registration fields"))
+		default:
+			httpx.WriteAPIError(w, r, httpx.InternalError())
 		}
-		if errors.Is(err, ErrInvalidEmail) ||
-			errors.Is(err, ErrPasswordTooShort) ||
-			errors.Is(err, ErrPasswordTooLong) ||
-			errors.Is(err, ErrMissingRequiredField) {
-			writeJSONProblem(w, http.StatusBadRequest, "Bad Request", err.Error())
-			return
-		}
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to complete registration")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(res)
+	httpx.WriteJSON(w, http.StatusCreated, res)
 }
 
 func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only POST is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only POST is supported"))
 		return
 	}
 
@@ -116,14 +116,13 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	// 1. Rate limit login by IP
 	if allowed, retryAfter := h.limiter.Allow(r.Context(), "login:ip:"+ip, h.rateLimits.LoginPerIPLimit, h.rateLimits.LoginPerIPWindow); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-		writeJSONProblem(w, http.StatusTooManyRequests, "Too Many Requests", "login rate limit exceeded for this IP; please try again later")
+		httpx.WriteAPIError(w, r, httpx.TooManyRequests("login rate limit exceeded for this IP; please try again later"))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var req LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &req); err != nil {
+		writeDecodeOrAPIError(w, r, err)
 		return
 	}
 
@@ -132,14 +131,14 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		// 2. Rate limit login by account identifier (anti-enumeration: applies whether account exists or not)
 		if allowed, retryAfter := h.limiter.Allow(r.Context(), "login:account:"+normEmail, h.rateLimits.LoginPerAccountLimit, h.rateLimits.LoginPerAccountWindow); !allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-			writeJSONProblem(w, http.StatusTooManyRequests, "Too Many Requests", "login rate limit exceeded for this account; please try again later")
+			httpx.WriteAPIError(w, r, httpx.TooManyRequests("login rate limit exceeded for this account; please try again later"))
 			return
 		}
 	}
 
 	// 3. Drop invalid password lengths before triggering expensive Argon2id computations
 	if len(req.Password) < 10 || len(req.Password) > 128 {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "invalid email or password")
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid email or password"))
 		return
 	}
 
@@ -147,22 +146,20 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.service.Login(r.Context(), req, ua, ip)
 	if err != nil {
-		if errors.Is(err, ErrInvalidCredentials) {
-			writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "invalid email or password")
+		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserInactive) {
+			httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid email or password"))
 			return
 		}
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to authenticate")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only POST is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only POST is supported"))
 		return
 	}
 
@@ -171,14 +168,13 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	// 1. Rate limit refresh by IP
 	if allowed, retryAfter := h.limiter.Allow(r.Context(), "refresh:ip:"+ip, h.rateLimits.RefreshPerIPLimit, h.rateLimits.RefreshPerIPWindow); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-		writeJSONProblem(w, http.StatusTooManyRequests, "Too Many Requests", "refresh rate limit exceeded for this IP; please try again later")
+		httpx.WriteAPIError(w, r, httpx.TooManyRequests("refresh rate limit exceeded for this IP; please try again later"))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var req RefreshRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "malformed JSON request body")
+	if err := httpx.DecodeStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &req); err != nil {
+		writeDecodeOrAPIError(w, r, err)
 		return
 	}
 
@@ -187,7 +183,7 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		tokenHashPrefix := HashSessionToken(req.RefreshToken)[:16]
 		if allowed, retryAfter := h.limiter.Allow(r.Context(), "refresh:token:"+tokenHashPrefix, h.rateLimits.RefreshTokenLimit, h.rateLimits.RefreshTokenWindow); !allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
-			writeJSONProblem(w, http.StatusTooManyRequests, "Too Many Requests", "refresh rate limit exceeded for this session; please try again later")
+			httpx.WriteAPIError(w, r, httpx.TooManyRequests("refresh rate limit exceeded for this session; please try again later"))
 			return
 		}
 	}
@@ -196,34 +192,33 @@ func (h *Handler) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.service.RefreshToken(r.Context(), req.RefreshToken, ua, ip)
 	if err != nil {
-		if errors.Is(err, ErrSessionReplayDetected) {
-			writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "session revoked due to token reuse")
-			return
+		switch {
+		case errors.Is(err, ErrSessionReplayDetected):
+			httpx.WriteAPIError(w, r, httpx.Unauthorized("session revoked due to token reuse"))
+		case errors.Is(err, ErrSessionNotFound), errors.Is(err, ErrSessionRevoked), errors.Is(err, ErrSessionExpired), errors.Is(err, ErrUserInactive):
+			httpx.WriteAPIError(w, r, httpx.Unauthorized("invalid or expired refresh token"))
+		default:
+			httpx.WriteAPIError(w, r, httpx.InternalError())
 		}
-		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrSessionRevoked) || errors.Is(err, ErrSessionExpired) {
-			writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "invalid or expired refresh token")
-			return
-		}
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to refresh session")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only POST is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only POST is supported"))
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
 	var req LogoutRequest
-	_ = json.NewDecoder(r.Body).Decode(&req) // Ignore EOF if empty
+	if err := httpx.DecodeOptionalStrictJSON(w, r, httpx.DefaultMaxJSONBodyBytes, &req); err != nil {
+		writeDecodeOrAPIError(w, r, err)
+		return
+	}
 
-	if req.RefreshToken != "" {
+	if strings.TrimSpace(req.RefreshToken) != "" {
 		_ = h.service.Logout(r.Context(), req.RefreshToken)
 	}
 
@@ -232,48 +227,50 @@ func (h *Handler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) HandleGetMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only GET is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only GET is supported"))
 		return
 	}
 
 	userID, ok := UserIDFromContext(r.Context())
 	if !ok {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "unauthenticated request")
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("unauthenticated request"))
 		return
 	}
 
 	familyID, ok := FamilyIDFromContext(r.Context())
 	if !ok {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "no active family context")
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("no active family context"))
 		return
 	}
 
 	profile, err := h.service.GetMe(r.Context(), userID, familyID)
 	if err != nil {
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to retrieve profile")
+		if errors.Is(err, ErrUserNotFound) {
+			httpx.WriteAPIError(w, r, httpx.Unauthorized("authenticated user not found"))
+			return
+		}
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(profile)
+	httpx.WriteJSON(w, http.StatusOK, profile)
 }
 
 func (h *Handler) HandleListSessions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only GET is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only GET is supported"))
 		return
 	}
 
 	userID, ok := UserIDFromContext(r.Context())
 	if !ok {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "unauthenticated request")
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("unauthenticated request"))
 		return
 	}
 
 	sessions, err := h.service.ListSessions(r.Context(), userID)
 	if err != nil {
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to list sessions")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
@@ -281,49 +278,59 @@ func (h *Handler) HandleListSessions(w http.ResponseWriter, r *http.Request) {
 		sessions = []SessionDTO{}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(sessions)
+	httpx.WriteJSON(w, http.StatusOK, sessions)
 }
 
 func (h *Handler) HandleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
-		writeJSONProblem(w, http.StatusMethodNotAllowed, "Method Not Allowed", "only DELETE is supported")
+		httpx.WriteAPIError(w, r, httpx.MethodNotAllowed("only DELETE is supported"))
 		return
 	}
 
 	userID, ok := UserIDFromContext(r.Context())
 	if !ok {
-		writeJSONProblem(w, http.StatusUnauthorized, "Unauthorized", "unauthenticated request")
+		httpx.WriteAPIError(w, r, httpx.Unauthorized("unauthenticated request"))
 		return
 	}
 
-	idStr := r.PathValue("id")
+	idStr := strings.TrimSpace(r.PathValue("id"))
 	if idStr == "" {
-		// Fallback extraction
+		// Fallback extraction when handler is invoked directly without ServeMux pattern binding
 		idx := strings.LastIndex(r.URL.Path, "/")
 		if idx != -1 && idx < len(r.URL.Path)-1 {
-			idStr = r.URL.Path[idx+1:]
+			idStr = strings.TrimSpace(r.URL.Path[idx+1:])
 		}
 	}
 
 	sessionID, err := uuid.Parse(idStr)
-	if err != nil {
-		writeJSONProblem(w, http.StatusBadRequest, "Bad Request", "invalid session UUID")
+	if err != nil || sessionID == uuid.Nil {
+		httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeInvalidUUID, "invalid session UUID", httpx.FieldError{
+			Name:   "id",
+			Reason: "must be a valid non-nil UUID",
+		}))
 		return
 	}
 
 	err = h.service.RevokeSession(r.Context(), userID, sessionID)
 	if err != nil {
 		if errors.Is(err, ErrSessionNotFound) {
-			writeJSONProblem(w, http.StatusNotFound, "Not Found", "session not found")
+			httpx.WriteAPIError(w, r, httpx.NotFound("session not found"))
 			return
 		}
-		writeJSONProblem(w, http.StatusInternalServerError, "Internal Server Error", "failed to revoke session")
+		httpx.WriteAPIError(w, r, httpx.InternalError())
 		return
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeDecodeOrAPIError(w http.ResponseWriter, r *http.Request, err error) {
+	var apiErr *httpx.APIError
+	if errors.As(err, &apiErr) {
+		httpx.WriteAPIError(w, r, apiErr)
+		return
+	}
+	httpx.WriteAPIError(w, r, httpx.BadRequest(httpx.CodeBadRequest, "malformed JSON request body"))
 }
 
 func (h *Handler) extractClientIP(r *http.Request) string {
