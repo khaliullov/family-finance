@@ -173,6 +173,8 @@ func MapDomainError(err error) Problem {
 			return Conflict("concurrent state transition conflict; please retry").Problem
 		case "22P02": // invalid_text_representation
 			return BadRequest(CodeBadRequest, "invalid identifier or input syntax").Problem
+		case "22001": // string_data_right_truncation
+			return UnprocessableEntity("input value exceeds maximum allowed length").Problem
 		case "23503", "23514": // foreign_key_violation / check_violation
 			return UnprocessableEntity("request violates domain integrity constraints").Problem
 		case "57P01", "57P02", "57P03", "53300": // admin_shutdown / cannot_connect_now / too_many_connections

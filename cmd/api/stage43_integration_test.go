@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -1347,6 +1349,769 @@ func TestStage43_FinancialMutations_Idempotency_CategoryArchive_Concurrency_Reco
 			if cnt < 1 {
 				t.Errorf("missing required audit_logs entry for action %q", act)
 			}
+		}
+	})
+}
+
+func TestStage43_P2Remediation_ADV001_To_ADV005_PG16(t *testing.T) {
+	ensureStage41Migrated(t)
+	ctx := context.Background()
+
+	pool, err := database.NewPool(ctx, stage41AppConnStr())
+	if err != nil {
+		t.Fatalf("database.NewPool (family_app) failed: %v", err)
+	}
+	defer pool.Close()
+
+	workerPool, err := database.NewWorkerPool(ctx, "postgres://family_worker:worker_secret_placeholder@localhost:5432/family_finance_migration_test?sslmode=disable")
+	if err != nil {
+		t.Fatalf("database.NewWorkerPool (family_worker) failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	adminPool, err := pgxpool.New(ctx, "postgres://postgres:postgres@localhost:5432/family_finance_migration_test?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	var logBuf bytes.Buffer
+	testLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	authCfg := auth.DefaultConfig()
+	authCfg.JWTSecret = "stage43-p2-remediation-secret-key-at-least-32b!!"
+	authCfg.RateLimits.RegisterPerIPLimit = 100
+
+	router, err := setupRouter(pool, &authCfg, RouterOptions{Logger: testLogger})
+	if err != nil {
+		t.Fatalf("setupRouter failed: %v", err)
+	}
+
+	// Bootstrap Family A: actorOwner (starts owner, later downgraded for ADV-004), permanentOwner, partnerB, partnerC
+	actorOwner := registerUserViaHTTP(t, router, "p2-actor")
+	permanentOwner := registerUserViaHTTP(t, router, "p2-perm-owner")
+	partnerB := registerUserViaHTTP(t, router, "p2-partnerB")
+	partnerC := registerUserViaHTTP(t, router, "p2-partnerC")
+	familyB := registerUserViaHTTP(t, router, "p2-famB")
+
+	err = database.WithFamilyUserTx(ctx, pool, actorOwner.Family.ID, actorOwner.User.ID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, actorOwner.Family.ID, permanentOwner.User.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'partner')`, actorOwner.Family.ID, partnerB.User.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'partner')`, actorOwner.Family.ID, partnerC.User.ID); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed family members failed: %v", err)
+	}
+
+	famAHdr := actorOwner.Family.ID.String()
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.families WHERE id IN ($1, $2)`, actorOwner.Family.ID, familyB.Family.ID)
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.users WHERE id IN ($1, $2, $3, $4, $5)`,
+			actorOwner.User.ID, permanentOwner.User.ID, partnerB.User.ID, partnerC.User.ID, familyB.User.ID)
+	})
+
+	var (
+		accPartnerB, accPartnerB2, accActorRUB, accPermRUB uuid.UUID
+		sysCatExpID                                        uuid.UUID
+		customCat1, customCatArch, customCatDel            uuid.UUID
+		ruleLinkedID                                       uuid.UUID
+		btPartnerSplitTarget, btTransferSrc, btTransferDst uuid.UUID
+		tmAdv4ID                                           uuid.UUID
+		btLegacySplitID                                    uuid.UUID
+		btRestoreFullID, btRestoreExclID, btRestoreCatArch uuid.UUID
+		btRestoreRuleDelID                                 uuid.UUID
+	)
+
+	tOrig := time.Date(2026, 5, 10, 14, 22, 33, 123456000, time.UTC)
+	fromStr := "2026-05-01T00:00:00Z"
+	toStr := "2026-05-31T23:59:59Z"
+
+	err = database.WithFamilyUserTx(ctx, pool, actorOwner.Family.ID, actorOwner.User.ID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			SELECT id FROM public.categories WHERE family_id = $1 AND is_system = TRUE AND type = 'expense' ORDER BY name ASC LIMIT 1
+		`, actorOwner.Family.ID).Scan(&sysCatExpID); err != nil {
+			return err
+		}
+		for _, cDef := range []struct {
+			name string
+			dst  *uuid.UUID
+		}{
+			{"Custom Dining P2", &customCat1},
+			{"ToArchive P2", &customCatArch},
+			{"ToDelete P2", &customCatDel},
+		} {
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO public.categories (family_id, name, type, is_system)
+				VALUES ($1, $2, 'expense', FALSE) RETURNING id
+			`, actorOwner.Family.ID, cDef.name).Scan(cDef.dst); err != nil {
+				return err
+			}
+		}
+
+		for _, aDef := range []struct {
+			owner uuid.UUID
+			name  string
+			dst   *uuid.UUID
+		}{
+			{partnerB.User.ID, "PartnerB Checking", &accPartnerB},
+			{partnerB.User.ID, "PartnerB Savings", &accPartnerB2},
+			{actorOwner.User.ID, "Actor Checking", &accActorRUB},
+			{permanentOwner.User.ID, "PermOwner Checking", &accPermRUB},
+		} {
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO public.accounts (family_id, owner_user_id, name, type, currency, current_balance_minor, balance_source, balance_updated_at)
+				VALUES ($1, $2, $3, 'checking', 'RUB', 500000, 'bank_api', NOW()) RETURNING id
+			`, actorOwner.Family.ID, aDef.owner, aDef.name).Scan(aDef.dst); err != nil {
+				return err
+			}
+		}
+
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.categorization_rules (family_id, created_by_user_id, category_id, priority, rule_type, match_value)
+			VALUES ($1, $2, $3, 25, 'merchant_name_contains', 'hotel_orig') RETURNING id
+		`, actorOwner.Family.ID, permanentOwner.User.ID, customCat1).Scan(&ruleLinkedID); err != nil {
+			return err
+		}
+
+		insertTxWithEntry := func(accID uuid.UUID, fp string, amt int64, cls string, catID *uuid.UUID, catSrc string, ruleID *uuid.UUID, reason *string, catAt *time.Time, payer *uuid.UUID, benef string, comment *string, ts time.Time, isSplit bool) (uuid.UUID, error) {
+			var bID uuid.UUID
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO public.bank_transactions (
+					family_id, account_id, fingerprint_hash, fingerprint_sequence,
+					amount_minor, currency, account_amount_minor, account_currency,
+					booking_status, operation_type, transaction_time, posted_time, raw_description
+				) VALUES ($1, $2, $3, 1, $4, 'RUB', $4, 'RUB', 'posted', 'purchase', $5, $5, 'P2 Remediation Tx')
+				RETURNING id
+			`, actorOwner.Family.ID, accID, fp, amt, ts).Scan(&bID); err != nil {
+				return uuid.Nil, err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.accounting_entries (
+					family_id, bank_transaction_id, account_id, category_id, category_source,
+					categorized_by_rule_id, categorization_reason, categorized_at,
+					amount_minor, currency, classification, payer_user_id, beneficiary_type,
+					entry_time, user_comment, is_split, is_manual
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'RUB', $10, $11, $12, $13, $14, $15, FALSE)
+			`, actorOwner.Family.ID, bID, accID, catID, catSrc, ruleID, reason, catAt, amt, cls, payer, benef, ts, comment, isSplit); err != nil {
+				return uuid.Nil, err
+			}
+			return bID, nil
+		}
+
+		var err error
+		btPartnerSplitTarget, err = insertTxWithEntry(accPartnerB, "p2_fp_adv4_split", -60000, "expense", nil, "none", nil, nil, nil, &partnerB.User.ID, "partner_b", nil, tOrig, false)
+		if err != nil {
+			return err
+		}
+		btTransferSrc, err = insertTxWithEntry(accPartnerB, "p2_fp_adv4_tr_src", -40000, "expense", nil, "none", nil, nil, nil, nil, "household", nil, tOrig, false)
+		if err != nil {
+			return err
+		}
+		btTransferDst, err = insertTxWithEntry(accPartnerB2, "p2_fp_adv4_tr_dst", 40000, "income", nil, "none", nil, nil, nil, nil, "household", nil, tOrig.Add(time.Minute), false)
+		if err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.transfer_matches (
+				family_id, source_bank_transaction_id, destination_bank_transaction_id,
+				match_type, confidence_score, status, fee_minor, match_explanation
+			) VALUES ($1, $2, $3, 'probable', 90.00, 'suggested', 0, '{"rule_version":"v1","tier":2,"scenario":"p2","evidence_codes":["exact_amount"],"summary":"p2"}'::jsonb)
+			RETURNING id
+		`, actorOwner.Family.ID, btTransferSrc, btTransferDst).Scan(&tmAdv4ID); err != nil {
+			return err
+		}
+
+		// Legacy split (2 accounting entries with is_split=TRUE without bank_transaction_split_baselines row)
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.bank_transactions (
+				family_id, account_id, fingerprint_hash, fingerprint_sequence,
+				amount_minor, currency, account_amount_minor, account_currency,
+				booking_status, operation_type, transaction_time, posted_time, raw_description
+			) VALUES ($1, $2, 'p2_fp_legacy_split', 1, -20000, 'RUB', -20000, 'RUB', 'posted', 'purchase', $3, $3, 'Legacy Split Tx')
+			RETURNING id
+		`, actorOwner.Family.ID, accPermRUB, tOrig).Scan(&btLegacySplitID); err != nil {
+			return err
+		}
+		for i := 0; i < 2; i++ {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO public.accounting_entries (
+					family_id, bank_transaction_id, account_id, category_id, category_source,
+					amount_minor, currency, classification, beneficiary_type, entry_time, is_split, is_manual
+				) VALUES ($1, $2, $3, $4, 'manual', -10000, 'RUB', 'expense', 'household', $5, TRUE, FALSE)
+			`, actorOwner.Family.ID, btLegacySplitID, accPermRUB, &customCat1, tOrig); err != nil {
+				return err
+			}
+		}
+
+		// ADV-005 deterministic restoration targets
+		ruleReason := "matched hotel_orig rule"
+		origComment := "original hotel invoice #42"
+		btRestoreFullID, err = insertTxWithEntry(accPermRUB, "p2_fp_restore_full", -100000, "expense", &customCat1, "rule", &ruleLinkedID, &ruleReason, &tOrig, &partnerB.User.ID, "partner_b", &origComment, tOrig, false)
+		if err != nil {
+			return err
+		}
+		exclReason := "excluded settlement adjustment"
+		exclComment := "keep excluded state"
+		btRestoreExclID, err = insertTxWithEntry(accPermRUB, "p2_fp_restore_excl", -50000, "excluded", &customCat1, "manual", nil, &exclReason, &tOrig, &partnerB.User.ID, "child", &exclComment, tOrig, false)
+		if err != nil {
+			return err
+		}
+		archComment := "original before archive"
+		btRestoreCatArch, err = insertTxWithEntry(accPermRUB, "p2_fp_restore_arch", -30000, "expense", &customCatArch, "manual", nil, &exclReason, &tOrig, &partnerB.User.ID, "other", &archComment, tOrig, false)
+		if err != nil {
+			return err
+		}
+		btRestoreRuleDelID, err = insertTxWithEntry(accPermRUB, "p2_fp_restore_rdel", -35000, "expense", &customCat1, "rule", &ruleLinkedID, &ruleReason, &tOrig, &partnerB.User.ID, "partner_a", &origComment, tOrig, false)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed Stage 4.3 P2 remediation fixtures failed: %v", err)
+	}
+
+	// =========================================================================
+	// ADV-003: Consistent SYSTEM_CATEGORY_IMMUTABLE Error Codes
+	// =========================================================================
+	t.Run("ADV003_system_category_immutable_code", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPatch, "/api/v1/categories/" + sysCatExpID.String(), `{"name":"HackSys"}`},
+			{http.MethodPost, "/api/v1/categories/" + sysCatExpID.String() + "/archive", ""},
+			{http.MethodDelete, "/api/v1/categories/" + sysCatExpID.String(), ""},
+		} {
+			rr := doAuthJSONWithHeaders(router, tc.method, tc.path, permanentOwner.AccessToken, famAHdr, nil, tc.body)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("%s %s expected 403, got %d (%s)", tc.method, tc.path, rr.Code, rr.Body.String())
+			}
+			var prob api.Problem
+			_ = json.Unmarshal(rr.Body.Bytes(), &prob)
+			if prob.Code != api.CodeSystemCategoryImmutable {
+				t.Fatalf("%s %s expected code %s, got %q (%s)", tc.method, tc.path, api.CodeSystemCategoryImmutable, prob.Code, rr.Body.String())
+			}
+		}
+	})
+
+	// =========================================================================
+	// ADV-002: Rule Validation Bounds (Priority 1..10000, match_value <= 255 runes, Zero 22001/500)
+	// =========================================================================
+	t.Run("ADV002_rule_validation_and_zero_500", func(t *testing.T) {
+		var rulesBefore, auditsBefore int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.categorization_rules WHERE family_id = $1`, actorOwner.Family.ID).Scan(&rulesBefore)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsBefore)
+
+		longASCII := strings.Repeat("a", 256)
+		longUTF8 := strings.Repeat("я", 256)
+		maxUTF8 := strings.Repeat("я", 255)
+
+		invalidCreatePayloads := []struct {
+			name string
+			body string
+		}{
+			{"priority_zero", fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":"cafe","priority":0}`, customCat1)},
+			{"priority_negative", fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":"cafe","priority":-5}`, customCat1)},
+			{"priority_over_max", fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":"cafe","priority":10001}`, customCat1)},
+			{"match_256_ascii", fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":%q,"priority":10}`, customCat1, longASCII)},
+			{"match_256_utf8", fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":%q,"priority":10}`, customCat1, longUTF8)},
+			{"regex_invalid_bracket", fmt.Sprintf(`{"category_id":"%s","rule_type":"description_regex","match_value":"[unclosed","priority":10}`, customCat1)},
+			{"regex_unclosed", fmt.Sprintf(`{"category_id":"%s","rule_type":"description_regex","match_value":"(abc","priority":10}`, customCat1)},
+		}
+		for idx, tc := range invalidCreatePayloads {
+			rr := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/rules", permanentOwner.AccessToken, famAHdr,
+				map[string]string{api.HeaderIdempotencyKey: fmt.Sprintf("adv2-invalid-%d", idx)}, tc.body)
+			if rr.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("create %s expected 422 (zero 500), got %d (%s)", tc.name, rr.Code, rr.Body.String())
+			}
+		}
+
+		// Verify zero DB / audit side effects from failed validation requests
+		var rulesAfterFail, auditsAfterFail int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.categorization_rules WHERE family_id = $1`, actorOwner.Family.ID).Scan(&rulesAfterFail)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsAfterFail)
+		if rulesAfterFail != rulesBefore || auditsAfterFail != auditsBefore {
+			t.Fatalf("failed create rule mutated DB/audit: rules %d->%d audits %d->%d", rulesBefore, rulesAfterFail, auditsBefore, auditsAfterFail)
+		}
+
+		// Boundary successes: priority=1, priority=10000, match_value=255 UTF-8 runes
+		rrBoundMin := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/rules", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv2-bound-min"},
+			fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":%q,"priority":1}`, customCat1, maxUTF8))
+		if rrBoundMin.Code != http.StatusCreated {
+			t.Fatalf("boundary create rule (prio=1, 255 runes) expected 201, got %d (%s)", rrBoundMin.Code, rrBoundMin.Body.String())
+		}
+		var createdRule api.CategorizationRuleDTO
+		_ = json.Unmarshal(rrBoundMin.Body.Bytes(), &createdRule)
+
+		rrBoundMax := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/rules", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv2-bound-max"},
+			fmt.Sprintf(`{"category_id":"%s","rule_type":"merchant_name_contains","match_value":"maxprio","priority":10000}`, customCat1))
+		if rrBoundMax.Code != http.StatusCreated {
+			t.Fatalf("boundary create rule (prio=10000) expected 201, got %d (%s)", rrBoundMax.Code, rrBoundMax.Body.String())
+		}
+
+		// PATCH invalid priority & match_value bounds -> 422 without modifying rule or creating audit
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsBefore)
+		for _, body := range []string{
+			`{"priority":0}`,
+			`{"priority":-1}`,
+			`{"priority":10001}`,
+			fmt.Sprintf(`{"match_value":%q}`, longASCII),
+			fmt.Sprintf(`{"match_value":%q}`, longUTF8),
+			`{"match_value":"   "}`,
+		} {
+			rrPatchBad := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/rules/"+createdRule.ID.String(), permanentOwner.AccessToken, famAHdr, nil, body)
+			if rrPatchBad.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("patch rule %s expected 422, got %d (%s)", body, rrPatchBad.Code, rrPatchBad.Body.String())
+			}
+		}
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsAfterFail)
+		if auditsAfterFail != auditsBefore {
+			t.Fatalf("failed patch rule created unexpected audit log entries: %d -> %d", auditsBefore, auditsAfterFail)
+		}
+
+		// Valid PATCH priority=10000 & match_value=255 runes -> 200
+		rrPatchOK := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/rules/"+createdRule.ID.String(), permanentOwner.AccessToken, famAHdr, nil,
+			fmt.Sprintf(`{"priority":10000,"match_value":%q}`, maxUTF8))
+		if rrPatchOK.Code != http.StatusOK {
+			t.Fatalf("valid boundary patch expected 200, got %d (%s)", rrPatchOK.Code, rrPatchOK.Body.String())
+		}
+	})
+
+	// =========================================================================
+	// ADV-004: Replay Authorization Enforced on EVERY Request
+	// =========================================================================
+	t.Run("ADV004_replay_authorization_after_downgrade_or_transfer", func(t *testing.T) {
+		// Step 1: While actorOwner is owner, execute idempotent operations targeting PartnerB's personal resources:
+		//  a) PUT /transactions/{btPartnerSplitTarget}/splits
+		//  b) POST /transfers/{tmAdv4ID}/confirm
+		//  c) POST /manual-transactions on PartnerB's account
+		//  d) POST /rules targeting PartnerB's account
+		splitKey := "adv4-owner-split-partner-acc"
+		splitBody := fmt.Sprintf(`{"splits":[{"amount_minor":-20000,"category_id":"%s"},{"amount_minor":-40000,"category_id":"%s"}]}`, customCat1, customCat1)
+		rrSplit1 := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btPartnerSplitTarget.String()+"/splits", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: splitKey}, splitBody)
+		if rrSplit1.Code != http.StatusOK {
+			t.Fatalf("initial owner split on partner account expected 200, got %d (%s)", rrSplit1.Code, rrSplit1.Body.String())
+		}
+
+		// Authorized retry BEFORE downgrade succeeds and sets Idempotency-Replayed: true
+		rrSplitAuthReplay := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btPartnerSplitTarget.String()+"/splits", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: splitKey}, splitBody)
+		if rrSplitAuthReplay.Code != http.StatusOK || rrSplitAuthReplay.Header().Get(api.HeaderIdempotencyReplayed) != "true" {
+			t.Fatalf("authorized replay expected 200+replayed, got %d replayed=%q", rrSplitAuthReplay.Code, rrSplitAuthReplay.Header().Get(api.HeaderIdempotencyReplayed))
+		}
+
+		confirmKey := "adv4-owner-confirm-partner-tr"
+		rrConf1 := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/transfers/"+tmAdv4ID.String()+"/confirm", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: confirmKey}, "")
+		if rrConf1.Code != http.StatusOK {
+			t.Fatalf("initial owner confirm on partner transfer expected 200, got %d (%s)", rrConf1.Code, rrConf1.Body.String())
+		}
+
+		manualKey := "adv4-owner-manual-partner"
+		manualBody := fmt.Sprintf(`{"account_id":"%s","amount_minor":-12000,"currency":"RUB","classification":"expense","category_id":"%s","entry_time":"2026-05-11T10:00:00Z"}`, accPartnerB, customCat1)
+		rrMan1 := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: manualKey}, manualBody)
+		if rrMan1.Code != http.StatusCreated {
+			t.Fatalf("initial owner manual tx on partner account expected 201, got %d (%s)", rrMan1.Code, rrMan1.Body.String())
+		}
+		var manDTO api.EntryMutationDTO
+		_ = json.Unmarshal(rrMan1.Body.Bytes(), &manDTO)
+
+		ruleKey := "adv4-owner-rule-partner"
+		ruleBody := fmt.Sprintf(`{"category_id":"%s","scope":"family","account_id":"%s","rule_type":"merchant_name_contains","match_value":"adv4shop","priority":15}`, customCat1, accPartnerB)
+		rrRule1 := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/rules", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: ruleKey}, ruleBody)
+		if rrRule1.Code != http.StatusCreated {
+			t.Fatalf("initial owner account rule on partner account expected 201, got %d (%s)", rrRule1.Code, rrRule1.Body.String())
+		}
+		var ruleDTO api.CategorizationRuleDTO
+		_ = json.Unmarshal(rrRule1.Body.Bytes(), &ruleDTO)
+
+		// Also create PartnerB's OWN manual transaction on accPartnerB2 (before ownership changes)
+		partnerManKey := "adv4-partner-own-manual"
+		partnerManBody := fmt.Sprintf(`{"account_id":"%s","amount_minor":-5000,"currency":"RUB","classification":"expense","category_id":"%s","entry_time":"2026-05-11T11:00:00Z"}`, accPartnerB2, customCat1)
+		rrPartnerMan := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", partnerB.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: partnerManKey}, partnerManBody)
+		if rrPartnerMan.Code != http.StatusCreated {
+			t.Fatalf("partnerB initial manual tx expected 201, got %d (%s)", rrPartnerMan.Code, rrPartnerMan.Body.String())
+		}
+
+		// Record DB counts BEFORE replay attempts
+		var entriesBefore, auditsBefore int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, actorOwner.Family.ID).Scan(&entriesBefore)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsBefore)
+
+		// Step 2: Downgrade actorOwner from 'owner' -> 'partner' in PostgreSQL
+		if _, err := adminPool.Exec(ctx, `
+			UPDATE public.family_members SET role = 'partner' WHERE family_id = $1 AND user_id = $2
+		`, actorOwner.Family.ID, actorOwner.User.ID); err != nil {
+			t.Fatalf("downgrade actorOwner to partner failed: %v", err)
+		}
+
+		// Step 3: Replay exact same keys & payloads + mismatched payload probe
+		// Every replay MUST return 403 Forbidden, NO Idempotency-Replayed header, and NOT leak cached DTO IDs!
+		replayCases := []struct {
+			name     string
+			method   string
+			path     string
+			key      string
+			body     string
+			secretID string
+		}{
+			{"replay_split", http.MethodPut, "/api/v1/transactions/" + btPartnerSplitTarget.String() + "/splits", splitKey, splitBody, ""},
+			{"replay_split_mismatched_body", http.MethodPut, "/api/v1/transactions/" + btPartnerSplitTarget.String() + "/splits", splitKey, `{"splits":[{"amount_minor":-30000},{"amount_minor":-30000}]}`, ""},
+			{"replay_confirm_transfer", http.MethodPost, "/api/v1/transfers/" + tmAdv4ID.String() + "/confirm", confirmKey, "", "confidence_score"},
+			{"replay_manual_tx", http.MethodPost, "/api/v1/manual-transactions", manualKey, manualBody, manDTO.ID.String()},
+			{"replay_account_rule", http.MethodPost, "/api/v1/rules", ruleKey, ruleBody, ruleDTO.ID.String()},
+		}
+		for _, rc := range replayCases {
+			rr := doAuthJSONWithHeaders(router, rc.method, rc.path, actorOwner.AccessToken, famAHdr,
+				map[string]string{api.HeaderIdempotencyKey: rc.key}, rc.body)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("%s after owner->partner downgrade expected 403, got %d (%s)", rc.name, rr.Code, rr.Body.String())
+			}
+			if rr.Header().Get(api.HeaderIdempotencyReplayed) != "" {
+				t.Fatalf("%s disclosed Idempotency-Replayed header on denied replay", rc.name)
+			}
+			if rc.secretID != "" && strings.Contains(rr.Body.String(), rc.secretID) {
+				t.Fatalf("%s leaked cached resource UUID %s in denied replay response: %s", rc.name, rc.secretID, rr.Body.String())
+			}
+		}
+
+		// Direct store.Execute test with STALE Principal (Role="owner") to prove Execute re-reads DB membership/role
+		idempStore := api.NewIdempotencyStore(pool, api.DefaultIdempotencyTTL)
+		mutSvc := api.NewMutationService(pool, nil, nil)
+		keyHash := api.HashIdempotencyKey(ruleKey)
+		staleP := api.Principal{UserID: actorOwner.User.ID, FamilyID: actorOwner.Family.ID, Role: api.RoleOwner}
+		_, staleErr := idempStore.Execute(ctx, staleP, "POST /api/v1/rules", keyHash, strings.Repeat("0", 64),
+			func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+				return mutSvc.AuthorizeCreateRuleReplayTx(ctx, tx, staleP, &accPartnerB, cachedBody)
+			},
+			func(tx pgx.Tx) (int, any, error) {
+				t.Fatal("stale replay must never invoke mutation closure")
+				return 0, nil, nil
+			})
+		if staleErr == nil || api.MapDomainError(staleErr).Status != http.StatusForbidden {
+			t.Fatalf("expected 403 from IdempotencyStore.Execute even with stale Principal, got %v", staleErr)
+		}
+
+		// Account ownership transfer: accPartnerB2 transferred from partnerB -> partnerC -> partnerB replay MUST return 403
+		if _, err := adminPool.Exec(ctx, `UPDATE public.accounts SET owner_user_id = $1 WHERE id = $2`, partnerC.User.ID, accPartnerB2); err != nil {
+			t.Fatalf("transfer account ownership failed: %v", err)
+		}
+		rrTransferredAcc := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", partnerB.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: partnerManKey}, partnerManBody)
+		if rrTransferredAcc.Code != http.StatusForbidden {
+			t.Fatalf("partnerB replay after losing account ownership expected 403, got %d (%s)", rrTransferredAcc.Code, rrTransferredAcc.Body.String())
+		}
+
+		// Downgrade actorOwner -> viewer: even non-account-scoped POST /categories replay MUST be denied (403)
+		catKey := "adv4-partner-cat"
+		catBody := `{"name":"BeforeViewerCat","type":"expense"}`
+		rrCat1 := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: catKey}, catBody)
+		if rrCat1.Code != http.StatusCreated {
+			t.Fatalf("create category as partner expected 201, got %d (%s)", rrCat1.Code, rrCat1.Body.String())
+		}
+		var createdCat api.CategoryDTO
+		_ = json.Unmarshal(rrCat1.Body.Bytes(), &createdCat)
+
+		if _, err := adminPool.Exec(ctx, `UPDATE public.family_members SET role = 'viewer' WHERE family_id = $1 AND user_id = $2`, actorOwner.Family.ID, actorOwner.User.ID); err != nil {
+			t.Fatalf("downgrade actorOwner to viewer failed: %v", err)
+		}
+		var auditsBeforeViewerReplay int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsBeforeViewerReplay)
+		rrCatViewerReplay := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", actorOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: catKey}, catBody)
+		if rrCatViewerReplay.Code != http.StatusForbidden || strings.Contains(rrCatViewerReplay.Body.String(), createdCat.ID.String()) {
+			t.Fatalf("viewer replay on POST /categories expected 403 without cached ID leak, got %d (%s)", rrCatViewerReplay.Code, rrCatViewerReplay.Body.String())
+		}
+
+		// Verify ZERO additional financial entries or duplicate audit logs were created during all denied replays
+		var entriesAfter, auditsAfter int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, actorOwner.Family.ID).Scan(&entriesAfter)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, actorOwner.Family.ID).Scan(&auditsAfter)
+		if entriesAfter != entriesBefore || auditsBeforeViewerReplay != auditsBefore+1 || auditsAfter != auditsBeforeViewerReplay {
+			t.Fatalf("denied replays caused DB/audit side effects: entries %d->%d audits %d -> %d (after valid create) -> %d",
+				entriesBefore, entriesAfter, auditsBefore, auditsBeforeViewerReplay, auditsAfter)
+		}
+
+		// Verify original mutations remain intact (manDTO exists, transfer match still confirmed, splits preserved)
+		var origStatus string
+		if err := adminPool.QueryRow(ctx, `SELECT status FROM public.transfer_matches WHERE id = $1`, tmAdv4ID).Scan(&origStatus); err != nil || origStatus != "confirmed" {
+			t.Fatalf("expected original transfer confirm preserved, status=%q err=%v", origStatus, err)
+		}
+		var manExists bool
+		if err := adminPool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.accounting_entries WHERE id = $1)`, manDTO.ID).Scan(&manExists); err != nil || !manExists {
+			t.Fatalf("expected original manual entry %s preserved", manDTO.ID)
+		}
+	})
+
+	// =========================================================================
+	// ADV-001: Bounded Expired Idempotency Cleanup Scheduler + Least Privilege
+	// =========================================================================
+	t.Run("ADV001_cleanup_scheduler_and_worker_least_privilege", func(t *testing.T) {
+		// Seed 9 expired idempotency keys across Family A and Family B + 2 unexpired keys
+		for i := 0; i < 9; i++ {
+			f, u := actorOwner.Family.ID, permanentOwner.User.ID
+			if i%2 == 1 {
+				f, u = familyB.Family.ID, familyB.User.ID
+			}
+			sum := sha256.Sum256([]byte(fmt.Sprintf("adv1-exp-%d", i)))
+			h := hex.EncodeToString(sum[:])
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, created_at, expires_at)
+				VALUES ($1, $2, 'POST /api/v1/categories', $3, $3, 201, '{"ok":true}'::jsonb, NOW() - INTERVAL '2 hours', NOW() - ($4::int * INTERVAL '1 minute'))
+			`, f, u, h, i+1); err != nil {
+				t.Fatalf("seed expired key %d failed: %v", i, err)
+			}
+		}
+		for i := 0; i < 2; i++ {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("adv1-live-%d", i)))
+			h := hex.EncodeToString(sum[:])
+			if _, err := adminPool.Exec(ctx, `
+				INSERT INTO public.idempotency_keys (family_id, user_id, route_key, key_hash, request_hash, response_status, response_body, created_at, expires_at)
+				VALUES ($1, $2, 'POST /api/v1/categories', $3, $3, 201, '{"live":true}'::jsonb, NOW(), NOW() + INTERVAL '6 hours')
+			`, actorOwner.Family.ID, permanentOwner.User.ID, h); err != nil {
+				t.Fatalf("seed live key %d failed: %v", i, err)
+			}
+		}
+
+		sched := api.NewIdempotencyCleanupScheduler(workerPool, 20*time.Millisecond, 4, testLogger)
+		schedCtx, schedCancel := context.WithCancel(ctx)
+		sched.Start(schedCtx)
+		// Calling Start again must be an idempotent no-op without spawning extra goroutines
+		sched.Start(schedCtx)
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			var expLeft int
+			_ = adminPool.QueryRow(ctx, `
+				SELECT count(*) FROM public.idempotency_keys
+				WHERE family_id IN ($1, $2) AND expires_at <= NOW()
+			`, actorOwner.Family.ID, familyB.Family.ID).Scan(&expLeft)
+			if expLeft == 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		sched.Stop()
+		schedCancel()
+
+		var expRemaining, liveRemaining int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.idempotency_keys WHERE family_id IN ($1, $2) AND expires_at <= NOW()`, actorOwner.Family.ID, familyB.Family.ID).Scan(&expRemaining)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.idempotency_keys WHERE family_id = $1 AND expires_at > NOW()`, actorOwner.Family.ID).Scan(&liveRemaining)
+		if expRemaining != 0 || liveRemaining < 2 {
+			t.Fatalf("cleanup scheduler failed: expired_remaining=%d live_remaining=%d", expRemaining, liveRemaining)
+		}
+
+		// Verify family_worker still has ZERO direct access to public.idempotency_keys
+		var workerDirectCnt int
+		if err := workerPool.QueryRow(ctx, `SELECT count(*) FROM public.idempotency_keys`).Scan(&workerDirectCnt); err == nil {
+			t.Fatalf("expected permission denied for workerPool direct SELECT on idempotency_keys")
+		}
+	})
+
+	// =========================================================================
+	// ADV-005: Deterministic Restoration of Original Split Transaction State
+	// =========================================================================
+	t.Run("ADV005_deterministic_split_baseline_and_legacy_conflict", func(t *testing.T) {
+		getMaySummary := func() (int64, int64, int64) {
+			rr := doAuthJSONWithHeaders(router, http.MethodGet,
+				fmt.Sprintf("/api/v1/analytics/summary?from=%s&to=%s", fromStr, toStr),
+				permanentOwner.AccessToken, famAHdr, nil, "")
+			if rr.Code != http.StatusOK {
+				t.Fatalf("analytics summary failed: %d (%s)", rr.Code, rr.Body.String())
+			}
+			var dto struct {
+				TotalsByCurrency []struct {
+					Currency     string `json:"currency"`
+					IncomeMinor  int64  `json:"income_minor"`
+					ExpenseMinor int64  `json:"expense_minor"`
+					TxCount      int64  `json:"transaction_count"`
+				} `json:"totals_by_currency"`
+			}
+			_ = json.Unmarshal(rr.Body.Bytes(), &dto)
+			for _, cur := range dto.TotalsByCurrency {
+				if cur.Currency == "RUB" {
+					return cur.IncomeMinor, cur.ExpenseMinor, cur.TxCount
+				}
+			}
+			return 0, 0, 0
+		}
+
+		baseInc, baseExp, baseCnt := getMaySummary()
+
+		// 1. Legacy split without baseline -> 409 SPLIT_BASELINE_MISSING without deleting entries or writing audit_logs
+		var legacyCountBefore, auditsBefore int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE bank_transaction_id = $1`, btLegacySplitID).Scan(&legacyCountBefore)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE entity_id = $1`, btLegacySplitID).Scan(&auditsBefore)
+		rrLegacy := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/transactions/"+btLegacySplitID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-legacy-conflict"}, "")
+		if rrLegacy.Code != http.StatusConflict {
+			t.Fatalf("legacy split removal expected 409, got %d (%s)", rrLegacy.Code, rrLegacy.Body.String())
+		}
+		var legProb api.Problem
+		_ = json.Unmarshal(rrLegacy.Body.Bytes(), &legProb)
+		if legProb.Code != api.CodeSplitBaselineMissing {
+			t.Fatalf("legacy split removal expected code %s, got %q", api.CodeSplitBaselineMissing, legProb.Code)
+		}
+		var legacyCountAfter, auditsAfter int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE bank_transaction_id = $1`, btLegacySplitID).Scan(&legacyCountAfter)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE entity_id = $1`, btLegacySplitID).Scan(&auditsAfter)
+		if legacyCountAfter != legacyCountBefore || auditsAfter != auditsBefore {
+			t.Fatalf("409 SPLIT_BASELINE_MISSING modified entries/audit: entries %d->%d audits %d->%d", legacyCountBefore, legacyCountAfter, auditsBefore, auditsAfter)
+		}
+
+		// 2. Failed split replacement does NOT create baseline row
+		rrFailSplit := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreFullID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-fail-mismatch"},
+			`{"splits":[{"amount_minor":-50000},{"amount_minor":-40000}]}`)
+		if rrFailSplit.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("mismatched split expected 422, got %d", rrFailSplit.Code)
+		}
+		var failBaselineCnt int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.bank_transaction_split_baselines WHERE bank_transaction_id = $1`, btRestoreFullID).Scan(&failBaselineCnt)
+		if failBaselineCnt != 0 {
+			t.Fatalf("failed split created unexpected baseline row")
+		}
+
+		// 3. First split on btRestoreFullID creates baseline -> repeated split changes categories/payers/classifications -> RemoveSplits restores EXACT original baseline!
+		rrFirstSplit := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreFullID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-full-split-1"},
+			fmt.Sprintf(`{"splits":[{"amount_minor":-30000,"category_id":"%s","classification":"excluded","payer_user_id":"%s","beneficiary_type":"household","user_comment":"sp1"},{"amount_minor":-70000,"category_id":"%s","classification":"excluded","payer_user_id":"%s","beneficiary_type":"partner_a","user_comment":"sp2"}]}`,
+				sysCatExpID, permanentOwner.User.ID, sysCatExpID, permanentOwner.User.ID))
+		if rrFirstSplit.Code != http.StatusOK {
+			t.Fatalf("first split expected 200, got %d (%s)", rrFirstSplit.Code, rrFirstSplit.Body.String())
+		}
+		var baselineCreatedAt time.Time
+		if err := adminPool.QueryRow(ctx, `SELECT created_at FROM public.bank_transaction_split_baselines WHERE bank_transaction_id = $1`, btRestoreFullID).Scan(&baselineCreatedAt); err != nil {
+			t.Fatalf("expected baseline row after first split: %v", err)
+		}
+
+		// Repeated split replacement MUST NOT overwrite original baseline
+		rrSecondSplit := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreFullID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-full-split-2"},
+			fmt.Sprintf(`{"splits":[{"amount_minor":-40000,"category_id":"%s","classification":"expense","payer_user_id":"%s","beneficiary_type":"other","user_comment":"rep1"},{"amount_minor":-60000,"classification":"excluded","beneficiary_type":"other","user_comment":"rep2"}]}`,
+				sysCatExpID, partnerC.User.ID))
+		if rrSecondSplit.Code != http.StatusOK {
+			t.Fatalf("repeated split expected 200, got %d (%s)", rrSecondSplit.Code, rrSecondSplit.Body.String())
+		}
+		var baseClassAfterSecond string
+		var baseCreatedAtAfter time.Time
+		if err := adminPool.QueryRow(ctx, `SELECT original_classification, created_at FROM public.bank_transaction_split_baselines WHERE bank_transaction_id = $1`, btRestoreFullID).Scan(&baseClassAfterSecond, &baseCreatedAtAfter); err != nil {
+			t.Fatalf("read baseline after 2nd split failed: %v", err)
+		}
+		if baseClassAfterSecond != "expense" || !baseCreatedAtAfter.Equal(baselineCreatedAt) {
+			t.Fatalf("repeated split modified baseline: class=%q created_at=%v vs %v", baseClassAfterSecond, baseCreatedAtAfter, baselineCreatedAt)
+		}
+
+		// RemoveSplits restores exact original entry & deletes baseline
+		rrRemoveFull := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/transactions/"+btRestoreFullID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-full-remove"}, "")
+		if rrRemoveFull.Code != http.StatusOK {
+			t.Fatalf("remove splits expected 200, got %d (%s)", rrRemoveFull.Code, rrRemoveFull.Body.String())
+		}
+		var restoredFull api.TransactionSplitsDTO
+		_ = json.Unmarshal(rrRemoveFull.Body.Bytes(), &restoredFull)
+		if restoredFull.IsSplit || len(restoredFull.Entries) != 1 {
+			t.Fatalf("unexpected restored shape: %+v", restoredFull)
+		}
+		re := restoredFull.Entries[0]
+		if re.Classification != "expense" ||
+			re.PayerUserID == nil || *re.PayerUserID != partnerB.User.ID ||
+			re.BeneficiaryType != "partner_b" ||
+			re.CategoryID == nil || *re.CategoryID != customCat1 ||
+			re.CategorySource != "rule" ||
+			re.CategorizedByRuleID == nil || *re.CategorizedByRuleID != ruleLinkedID ||
+			re.UserComment == nil || *re.UserComment != "original hotel invoice #42" ||
+			!re.EntryTime.Equal(tOrig) {
+			t.Fatalf("baseline restoration mismatch! got=%+v (want payer=%s cat=%s rule=%s time=%v)", re, partnerB.User.ID, customCat1, ruleLinkedID, tOrig)
+		}
+		var baseLeftAfter int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.bank_transaction_split_baselines WHERE bank_transaction_id = $1`, btRestoreFullID).Scan(&baseLeftAfter)
+		if baseLeftAfter != 0 {
+			t.Fatalf("expected baseline deleted after restoration, got %d rows", baseLeftAfter)
+		}
+
+		// Re-check May RUB analytics reconciliation after split + remove cycle
+		endInc, endExp, endCnt := getMaySummary()
+		if endInc != baseInc || endExp != baseExp || endCnt != baseCnt {
+			t.Fatalf("analytics drift after full split->remove cycle: got (%d,%d,%d) want (%d,%d,%d)", endInc, endExp, endCnt, baseInc, baseExp, baseCnt)
+		}
+
+		// 4. Excluded classification preserved even when splits used 'expense'
+		rrSplitExcl := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreExclID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-excl-split"},
+			fmt.Sprintf(`{"splits":[{"amount_minor":-20000,"classification":"expense","category_id":"%s"},{"amount_minor":-30000,"classification":"expense","category_id":"%s"}]}`, sysCatExpID, sysCatExpID))
+		if rrSplitExcl.Code != http.StatusOK {
+			t.Fatalf("split excluded tx expected 200, got %d (%s)", rrSplitExcl.Code, rrSplitExcl.Body.String())
+		}
+		rrRemExcl := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/transactions/"+btRestoreExclID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-excl-remove"}, "")
+		if rrRemExcl.Code != http.StatusOK {
+			t.Fatalf("remove splits on excluded tx expected 200, got %d (%s)", rrRemExcl.Code, rrRemExcl.Body.String())
+		}
+		var dtoExcl api.TransactionSplitsDTO
+		_ = json.Unmarshal(rrRemExcl.Body.Bytes(), &dtoExcl)
+		if len(dtoExcl.Entries) != 1 || dtoExcl.Entries[0].Classification != "excluded" || dtoExcl.Entries[0].BeneficiaryType != "child" ||
+			dtoExcl.Entries[0].UserComment == nil || *dtoExcl.Entries[0].UserComment != "keep excluded state" {
+			t.Fatalf("expected exact excluded restoration, got %+v", dtoExcl.Entries)
+		}
+
+		// 5. Archived original category -> conservative fallback (category_id=NULL, category_source='fallback') while keeping classification/payer/beneficiary/comment/time
+		rrSplitArch := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreCatArch.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-arch-split"},
+			fmt.Sprintf(`{"splits":[{"amount_minor":-15000,"category_id":"%s"},{"amount_minor":-15000,"category_id":"%s"}]}`, customCat1, customCat1))
+		if rrSplitArch.Code != http.StatusOK {
+			t.Fatalf("split arch-cat tx expected 200, got %d", rrSplitArch.Code)
+		}
+		rrArchCat := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories/"+customCatArch.String()+"/archive", permanentOwner.AccessToken, famAHdr, nil, "")
+		if rrArchCat.Code != http.StatusOK {
+			t.Fatalf("archive customCatArch expected 200, got %d", rrArchCat.Code)
+		}
+		rrRemArch := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/transactions/"+btRestoreCatArch.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-arch-remove"}, "")
+		if rrRemArch.Code != http.StatusOK {
+			t.Fatalf("remove splits after category archive expected 200, got %d (%s)", rrRemArch.Code, rrRemArch.Body.String())
+		}
+		var dtoArch api.TransactionSplitsDTO
+		_ = json.Unmarshal(rrRemArch.Body.Bytes(), &dtoArch)
+		if len(dtoArch.Entries) != 1 || dtoArch.Entries[0].CategoryID != nil || dtoArch.Entries[0].CategorySource != "fallback" ||
+			dtoArch.Entries[0].BeneficiaryType != "other" || dtoArch.Entries[0].UserComment == nil || *dtoArch.Entries[0].UserComment != "original before archive" {
+			t.Fatalf("expected conservative fallback when original category archived, got %+v", dtoArch.Entries)
+		}
+
+		// 6. Deleted rule while transaction is split -> ON DELETE SET NULL on baseline.original_categorized_by_rule_id, RemoveSplits succeeds preserving category_id/source
+		rrSplitRDel := doAuthJSONWithHeaders(router, http.MethodPut, "/api/v1/transactions/"+btRestoreRuleDelID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-rdel-split"},
+			fmt.Sprintf(`{"splits":[{"amount_minor":-15000,"category_id":"%s"},{"amount_minor":-20000,"category_id":"%s"}]}`, customCat1, customCat1))
+		if rrSplitRDel.Code != http.StatusOK {
+			t.Fatalf("split rdel tx expected 200, got %d", rrSplitRDel.Code)
+		}
+		rrDelRule := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/rules/"+ruleLinkedID.String(), permanentOwner.AccessToken, famAHdr, nil, "")
+		if rrDelRule.Code != http.StatusNoContent {
+			t.Fatalf("delete rule while tx split expected 204, got %d (%s)", rrDelRule.Code, rrDelRule.Body.String())
+		}
+		rrRemRDel := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/transactions/"+btRestoreRuleDelID.String()+"/splits", permanentOwner.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv5-rdel-remove"}, "")
+		if rrRemRDel.Code != http.StatusOK {
+			t.Fatalf("remove splits after rule delete expected 200, got %d (%s)", rrRemRDel.Code, rrRemRDel.Body.String())
+		}
+		var dtoRDel api.TransactionSplitsDTO
+		_ = json.Unmarshal(rrRemRDel.Body.Bytes(), &dtoRDel)
+		if len(dtoRDel.Entries) != 1 || dtoRDel.Entries[0].CategoryID == nil || *dtoRDel.Entries[0].CategoryID != customCat1 ||
+			dtoRDel.Entries[0].CategorySource != "rule" || dtoRDel.Entries[0].CategorizedByRuleID != nil || dtoRDel.Entries[0].BeneficiaryType != "partner_a" {
+			t.Fatalf("expected preserved category & NULL rule ID after rule deletion, got %+v", dtoRDel.Entries)
 		}
 	})
 }

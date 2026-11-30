@@ -208,3 +208,20 @@
 4. **(P2) `FINDING-4.3-ADV-004`:** Re-verify resource-level ownership (`CanMutatePersonalResource`) or invalidate/scope replay when an `owner` is downgraded to `partner`.
 5. **(P2) `FINDING-4.3-ADV-001`:** Schedule `IdempotencyStore.PurgeExpired` periodically across families (e.g., Stage 4.4 worker task).
 6. **(P3) `FINDING-4.3-ADV-006`, `007`, `008`:** Allow renaming active child categories under archived parents, handle explicit JSON `null` consistently on nullable patch fields, enforce `403` before `409` on bank-backed manual-endpoint probes, preserve `categorized_by_rule_id` on manual-tx updates, and correct Stage 4.3 report metadata.
+
+---
+
+## 9. Post-Audit P2 Remediation Status & Cross-Reference
+
+All five confirmed P2 findings (`FINDING-4.3-ADV-001` through `FINDING-4.3-ADV-005`) have been implemented and verified against PostgreSQL `16.16` and Go `-race` tests as documented in [STAGE_4_3_P2_REMEDIATION_REPORT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_4_3_P2_REMEDIATION_REPORT.md):
+
+| Finding | Severity | Post-Audit Status | Primary Remediation Artifact(s) |
+| :--- | :--- | :--- | :--- |
+| `FINDING-4.3-ADV-001` | P2 | **Remediated — Pending Independent Re-Audit** | [000029](file:///Volumes/work/work/go/family-finance/migrations/000029_stage4_3_p2_remediation.up.sql), [idempotency.go](file:///Volumes/work/work/go/family-finance/internal/api/idempotency.go), [main.go](file:///Volumes/work/work/go/family-finance/cmd/api/main.go), [pool.go](file:///Volumes/work/work/go/family-finance/internal/database/pool.go) |
+| `FINDING-4.3-ADV-002` | P2 | **Remediated — Pending Independent Re-Audit** | [service.go](file:///Volumes/work/work/go/family-finance/internal/categorizer/service.go), [errors.go](file:///Volumes/work/work/go/family-finance/internal/api/errors.go), [mutation_handlers.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_handlers.go), [mutation_service.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_service.go) |
+| `FINDING-4.3-ADV-003` | P2 | **Remediated — Pending Independent Re-Audit** | [idempotency.go](file:///Volumes/work/work/go/family-finance/internal/api/idempotency.go), [mutation_service.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_service.go), [v1.yaml](file:///Volumes/work/work/go/family-finance/docs/openapi/v1.yaml), [openapi_test.go](file:///Volumes/work/work/go/family-finance/internal/api/openapi_test.go) |
+| `FINDING-4.3-ADV-004` | P2 | **Remediated — Pending Independent Re-Audit** | [idempotency.go](file:///Volumes/work/work/go/family-finance/internal/api/idempotency.go), [mutation_service.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_service.go), [mutation_handlers.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_handlers.go) |
+| `FINDING-4.3-ADV-005` | P2 | **Remediated — Pending Independent Re-Audit** | [000029](file:///Volumes/work/work/go/family-finance/migrations/000029_stage4_3_p2_remediation.up.sql), [pool.go](file:///Volumes/work/work/go/family-finance/internal/database/pool.go), [mutation_service.go](file:///Volumes/work/work/go/family-finance/internal/api/mutation_service.go) |
+| `FINDING-4.3-ADV-006`..`008` | P3 | Open / Deferred (outside P2 remediation scope) | Tracked for Stage 4.4 / follow-up cleanup |
+
+**Note:** Original audit findings and `CONDITIONAL PASS` verdict remain preserved above until an independent second adversarial audit confirms the remediation.

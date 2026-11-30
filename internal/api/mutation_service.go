@@ -302,6 +302,302 @@ func verifyFamilyMemberTx(ctx context.Context, tx pgx.Tx, familyID, userID uuid.
 	return nil
 }
 
+// resolveLivePrincipalTx re-queries public.family_members inside the active transaction so stale
+// roles or revoked memberships are never trusted during mutation or idempotency replay.
+func resolveLivePrincipalTx(ctx context.Context, tx pgx.Tx, p Principal) (Principal, error) {
+	if p.UserID == uuid.Nil || p.FamilyID == uuid.Nil {
+		return Principal{}, Unauthorized("authentication and verified family membership required")
+	}
+	var dbRole string
+	err := tx.QueryRow(ctx, `
+		SELECT role
+		FROM public.family_members
+		WHERE family_id = $1 AND user_id = $2
+	`, p.FamilyID, p.UserID).Scan(&dbRole)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Principal{}, Forbidden("family membership is required")
+	}
+	if err != nil {
+		return Principal{}, fmt.Errorf("resolve live family membership: %w", err)
+	}
+	p.Role = strings.ToLower(strings.TrimSpace(dbRole))
+	return p, nil
+}
+
+func checkAccountOwnerTx(ctx context.Context, tx pgx.Tx, p Principal, accountID uuid.UUID, notFoundErr error, denyMsg string) error {
+	var accOwnerID uuid.UUID
+	err := tx.QueryRow(ctx, `
+		SELECT owner_user_id
+		FROM public.accounts
+		WHERE family_id = $1 AND id = $2
+	`, p.FamilyID, accountID).Scan(&accOwnerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return notFoundErr
+	}
+	if err != nil {
+		return fmt.Errorf("lookup account owner: %w", err)
+	}
+	if !CanMutatePersonalResource(p, accOwnerID) {
+		return Forbidden(denyMsg)
+	}
+	return nil
+}
+
+// AuthorizeCreateRuleReplayTx verifies live membership, write permissions, and account ownership
+// (for both the incoming request and any rule/account referenced in a cached replay response).
+func (s *MutationService) AuthorizeCreateRuleReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+	reqAccountID *uuid.UUID,
+	cachedBody json.RawMessage,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	if err := RequireWriteAccess(liveP); err != nil {
+		return err
+	}
+	if reqAccountID != nil && *reqAccountID != uuid.Nil {
+		if err := checkAccountOwnerTx(ctx, tx, liveP, *reqAccountID, categorizer.ErrAccountNotFound, "partners cannot attach rules to another family member's account"); err != nil {
+			return err
+		}
+	}
+	if len(cachedBody) > 0 {
+		var dto CategorizationRuleDTO
+		if err := json.Unmarshal(cachedBody, &dto); err == nil {
+			if dto.AccountID != nil && *dto.AccountID != uuid.Nil {
+				if err := checkAccountOwnerTx(ctx, tx, liveP, *dto.AccountID, Forbidden("account associated with cached rule is no longer accessible"), "partners cannot attach rules to another family member's account"); err != nil {
+					return err
+				}
+			}
+			if dto.ID != uuid.Nil {
+				var liveRuleAccID *uuid.UUID
+				var liveOwnerID *uuid.UUID
+				err := tx.QueryRow(ctx, `
+					SELECT r.account_id, a.owner_user_id
+					FROM public.categorization_rules r
+					LEFT JOIN public.accounts a ON a.family_id = r.family_id AND a.id = r.account_id
+					WHERE r.family_id = $1 AND r.id = $2
+				`, liveP.FamilyID, dto.ID).Scan(&liveRuleAccID, &liveOwnerID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("verify cached rule authorization: %w", err)
+				}
+				if err == nil && liveRuleAccID != nil {
+					if liveOwnerID == nil || !CanMutatePersonalResource(liveP, *liveOwnerID) {
+						return Forbidden("partners cannot access rules attached to another family member's account")
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// AuthorizeCreateManualTransactionReplayTx verifies live membership, write role, account ownership,
+// and payer attribution constraints before creating or replaying a manual transaction.
+func (s *MutationService) AuthorizeCreateManualTransactionReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+	in CreateManualTransactionInput,
+	cachedBody json.RawMessage,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	if err := RequireWriteAccess(liveP); err != nil {
+		return err
+	}
+	if in.PayerUserID != nil && *in.PayerUserID != liveP.UserID && liveP.Role != RoleOwner {
+		return Forbidden("partners cannot attribute manual transactions to another family member")
+	}
+	if in.AccountID != uuid.Nil {
+		if err := checkAccountOwnerTx(ctx, tx, liveP, in.AccountID, NotFound("account was not found"), "partners cannot create manual transactions on another family member's account"); err != nil {
+			return err
+		}
+	}
+	if len(cachedBody) > 0 {
+		var dto EntryMutationDTO
+		if err := json.Unmarshal(cachedBody, &dto); err == nil {
+			if dto.PayerUserID != nil && *dto.PayerUserID != liveP.UserID && liveP.Role != RoleOwner {
+				return Forbidden("partners cannot attribute manual transactions to another family member")
+			}
+			if dto.AccountID != uuid.Nil {
+				if err := checkAccountOwnerTx(ctx, tx, liveP, dto.AccountID, Forbidden("account associated with cached entry is no longer accessible"), "partners cannot access manual transactions on another family member's account"); err != nil {
+					return err
+				}
+			}
+			if dto.ID != uuid.Nil {
+				var liveOwnerID uuid.UUID
+				var livePayerID *uuid.UUID
+				err := tx.QueryRow(ctx, `
+					SELECT a.owner_user_id, ae.payer_user_id
+					FROM public.accounting_entries ae
+					JOIN public.accounts a ON a.family_id = ae.family_id AND a.id = ae.account_id
+					WHERE ae.family_id = $1 AND ae.id = $2
+				`, liveP.FamilyID, dto.ID).Scan(&liveOwnerID, &livePayerID)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("verify cached manual entry authorization: %w", err)
+				}
+				if err == nil {
+					if !CanMutatePersonalResource(liveP, liveOwnerID) {
+						return Forbidden("partners cannot access manual transactions on another family member's account")
+					}
+					if livePayerID != nil && *livePayerID != liveP.UserID && liveP.Role != RoleOwner {
+						return Forbidden("partners cannot access manual transactions attributed to another family member")
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// AuthorizeBankTxSplitsReplayTx verifies live membership, write permissions, target bank transaction
+// account ownership, and split payer attribution constraints before replay or split mutation.
+func (s *MutationService) AuthorizeBankTxSplitsReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+	bankTxID uuid.UUID,
+	splits []SplitItemInput,
+	cachedBody json.RawMessage,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	if err := RequireWriteAccess(liveP); err != nil {
+		return err
+	}
+	if bankTxID != uuid.Nil {
+		var accountOwnerID uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT a.owner_user_id
+			FROM public.bank_transactions bt
+			JOIN public.accounts a ON a.family_id = bt.family_id AND a.id = bt.account_id
+			WHERE bt.family_id = $1 AND bt.id = $2
+		`, liveP.FamilyID, bankTxID).Scan(&accountOwnerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return NotFound("bank transaction was not found")
+		}
+		if err != nil {
+			return fmt.Errorf("verify split bank transaction owner: %w", err)
+		}
+		if !CanMutatePersonalResource(liveP, accountOwnerID) {
+			return Forbidden("partners cannot modify splits on another family member's account")
+		}
+	}
+	for _, sp := range splits {
+		if sp.PayerUserID != nil && *sp.PayerUserID != liveP.UserID && liveP.Role != RoleOwner {
+			return Forbidden("partners cannot attribute split entries to another family member")
+		}
+	}
+	if len(cachedBody) > 0 {
+		var dto TransactionSplitsDTO
+		if err := json.Unmarshal(cachedBody, &dto); err == nil {
+			if dto.AccountID != uuid.Nil {
+				if err := checkAccountOwnerTx(ctx, tx, liveP, dto.AccountID, NotFound("bank transaction account was not found"), "partners cannot modify splits on another family member's account"); err != nil {
+					return err
+				}
+			}
+			for _, e := range dto.Entries {
+				if e.PayerUserID != nil && *e.PayerUserID != liveP.UserID && liveP.Role != RoleOwner {
+					return Forbidden("partners cannot attribute split entries to another family member")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// AuthorizeTransferMatchReplayTx verifies live membership, write permissions, and ownership of both
+// source and destination accounts involved in matchID before transfer confirmation/rejection replay.
+func (s *MutationService) AuthorizeTransferMatchReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+	matchID uuid.UUID,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	if err := RequireWriteAccess(liveP); err != nil {
+		return err
+	}
+	if matchID != uuid.Nil {
+		if err := verifyMatchAccountsAuthTx(ctx, tx, liveP, matchID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AuthorizeManualLinkTransferReplayTx verifies live membership, write permissions, and ownership of both
+// source and destination transactions/accounts before manual-link transfer execution or replay.
+func (s *MutationService) AuthorizeManualLinkTransferReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+	srcTxID, dstTxID uuid.UUID,
+	cachedBody json.RawMessage,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	if err := RequireWriteAccess(liveP); err != nil {
+		return err
+	}
+	for _, txID := range []uuid.UUID{srcTxID, dstTxID} {
+		if txID == uuid.Nil {
+			continue
+		}
+		var ownerID uuid.UUID
+		err := tx.QueryRow(ctx, `
+			SELECT a.owner_user_id
+			FROM public.bank_transactions bt
+			JOIN public.accounts a ON a.family_id = bt.family_id AND a.id = bt.account_id
+			WHERE bt.family_id = $1 AND bt.id = $2
+		`, liveP.FamilyID, txID).Scan(&ownerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return transfermatch.ErrTransactionNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("verify manual link tx owner: %w", err)
+		}
+		if !CanMutatePersonalResource(liveP, ownerID) {
+			return Forbidden("partners cannot manually link transactions on another family member's account")
+		}
+	}
+	if len(cachedBody) > 0 {
+		var dto TransferMatchDTO
+		if err := json.Unmarshal(cachedBody, &dto); err == nil && dto.ID != uuid.Nil {
+			if err := verifyMatchAccountsAuthTx(ctx, tx, liveP, dto.ID); err != nil && !errors.Is(err, transfermatch.ErrMatchNotFound) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// AuthorizeCreateCategoryReplayTx verifies live membership and write permissions on category creation replay.
+func (s *MutationService) AuthorizeCreateCategoryReplayTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p Principal,
+) error {
+	liveP, err := resolveLivePrincipalTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	return RequireWriteAccess(liveP)
+}
+
 func validateBeneficiaryType(raw string) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	if v == "" {
@@ -807,6 +1103,12 @@ func (s *MutationService) UpdateRule(
 			req.CategoryID = *patch.CategoryID
 		}
 		if patch.Priority != nil {
+			if *patch.Priority < categorizer.MinRulePriority || *patch.Priority > categorizer.MaxRulePriority {
+				return UnprocessableEntity("invalid rule priority", FieldError{
+					Name:   "priority",
+					Reason: fmt.Sprintf("must be between %d and %d", categorizer.MinRulePriority, categorizer.MaxRulePriority),
+				})
+			}
 			req.Priority = *patch.Priority
 		}
 		if patch.Scope != nil {
@@ -824,6 +1126,13 @@ func (s *MutationService) UpdateRule(
 			req.RuleType = categorizer.RuleType(strings.ToLower(strings.TrimSpace(*patch.RuleType)))
 		}
 		if patch.MatchValue != nil {
+			trimmedMatch := strings.TrimSpace(*patch.MatchValue)
+			if trimmedMatch == "" || len([]rune(trimmedMatch)) > categorizer.MaxRuleMatchValueRunes {
+				return UnprocessableEntity("invalid rule match value", FieldError{
+					Name:   "match_value",
+					Reason: fmt.Sprintf("must be between 1 and %d characters", categorizer.MaxRuleMatchValueRunes),
+				})
+			}
 			req.MatchValue = *patch.MatchValue
 		}
 		if patch.ClearMinAmount {
@@ -1642,7 +1951,10 @@ func (s *MutationService) ReplaceTransactionSplitsTx(
 
 	// Level 4: lock existing accounting entries in ascending ID order
 	oldRows, err := tx.Query(ctx, `
-		SELECT id, amount_minor, category_id, classification, entry_time
+		SELECT id, amount_minor, category_id, classification, entry_time,
+		       payer_user_id, beneficiary_type, category_source,
+		       categorized_by_rule_id, categorization_reason, categorized_at,
+		       user_comment, is_split
 		FROM public.accounting_entries
 		WHERE family_id = $1 AND bank_transaction_id = $2
 		ORDER BY id ASC
@@ -1657,23 +1969,79 @@ func (s *MutationService) ReplaceTransactionSplitsTx(
 		CategoryID     *uuid.UUID `json:"category_id,omitempty"`
 		Classification string     `json:"classification"`
 	}
+	type splitBaselineInput struct {
+		Classification       string
+		PayerUserID          *uuid.UUID
+		BeneficiaryType      string
+		CategoryID           *uuid.UUID
+		CategorySource       string
+		CategorizedByRuleID  *uuid.UUID
+		CategorizationReason *string
+		CategorizedAt        *time.Time
+		UserComment          *string
+		EntryTime            time.Time
+		IsSplit              bool
+	}
 	var oldSnaps []oldSnap
+	var firstBaselineCandidate *splitBaselineInput
 	entryTime := txTime.UTC()
 	for oldRows.Next() {
-		var sn oldSnap
-		var et time.Time
-		if err := oldRows.Scan(&sn.ID, &sn.AmountMinor, &sn.CategoryID, &sn.Classification, &et); err != nil {
+		var (
+			sn   oldSnap
+			et   time.Time
+			cand splitBaselineInput
+		)
+		if err := oldRows.Scan(
+			&sn.ID, &sn.AmountMinor, &sn.CategoryID, &sn.Classification, &et,
+			&cand.PayerUserID, &cand.BeneficiaryType, &cand.CategorySource,
+			&cand.CategorizedByRuleID, &cand.CategorizationReason, &cand.CategorizedAt,
+			&cand.UserComment, &cand.IsSplit,
+		); err != nil {
 			oldRows.Close()
 			return nil, err
 		}
 		if len(oldSnaps) == 0 {
 			entryTime = et.UTC()
+			cand.Classification = sn.Classification
+			cand.CategoryID = sn.CategoryID
+			cand.EntryTime = et.UTC()
+			firstBaselineCandidate = &cand
 		}
 		oldSnaps = append(oldSnaps, sn)
 	}
 	oldRows.Close()
 	if err := oldRows.Err(); err != nil {
 		return nil, err
+	}
+
+	// ADV-005: On the first unsplit -> split transition, persist the exact original accounting
+	// attributes into public.bank_transaction_split_baselines. ON CONFLICT DO NOTHING ensures the
+	// first captured baseline is immutable across repeated split replacements.
+	if len(oldSnaps) == 1 && firstBaselineCandidate != nil && !firstBaselineCandidate.IsSplit {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.bank_transaction_split_baselines (
+				bank_transaction_id, family_id, original_classification,
+				original_payer_user_id, original_beneficiary_type,
+				original_category_id, original_category_source,
+				original_categorized_by_rule_id, original_categorization_reason,
+				original_categorized_at, original_user_comment, original_entry_time
+			) VALUES (
+				$1, $2, $3,
+				$4, $5,
+				$6, $7,
+				$8, $9,
+				$10, $11, $12
+			)
+			ON CONFLICT (bank_transaction_id) DO NOTHING
+		`,
+			bankTxID, p.FamilyID, firstBaselineCandidate.Classification,
+			firstBaselineCandidate.PayerUserID, firstBaselineCandidate.BeneficiaryType,
+			firstBaselineCandidate.CategoryID, firstBaselineCandidate.CategorySource,
+			firstBaselineCandidate.CategorizedByRuleID, firstBaselineCandidate.CategorizationReason,
+			firstBaselineCandidate.CategorizedAt, firstBaselineCandidate.UserComment, firstBaselineCandidate.EntryTime,
+		); err != nil {
+			return nil, fmt.Errorf("persist split baseline: %w", err)
+		}
 	}
 
 	// Replace atomically: delete old entries and insert new split lines.
@@ -1815,11 +2183,112 @@ func (s *MutationService) RemoveTransactionSplitsTx(
 		return nil, Forbidden("partners cannot modify splits on another family member's account")
 	}
 
-	// Level 1 -> Level 4 (account FOR UPDATE serializes all mutations on this bank transaction)
+	// Level 1 -> Level 2 -> Level 4 (account FOR UPDATE serializes all mutations on this bank transaction)
 	if err := lockAccountsCanonical(ctx, tx, p.FamilyID, []uuid.UUID{accountID}); err != nil {
 		return nil, err
 	}
 
+	type splitBaseline struct {
+		Classification       string
+		PayerUserID          *uuid.UUID
+		BeneficiaryType      string
+		CategoryID           *uuid.UUID
+		CategorySource       string
+		CategorizedByRuleID  *uuid.UUID
+		CategorizationReason *string
+		CategorizedAt        *time.Time
+		UserComment          *string
+		EntryTime            time.Time
+	}
+	var (
+		base        splitBaseline
+		hasBaseline bool
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT original_classification,
+		       original_payer_user_id,
+		       original_beneficiary_type,
+		       original_category_id,
+		       original_category_source,
+		       original_categorized_by_rule_id,
+		       original_categorization_reason,
+		       original_categorized_at,
+		       original_user_comment,
+		       original_entry_time
+		FROM public.bank_transaction_split_baselines
+		WHERE family_id = $1 AND bank_transaction_id = $2
+	`, p.FamilyID, bankTxID).Scan(
+		&base.Classification,
+		&base.PayerUserID,
+		&base.BeneficiaryType,
+		&base.CategoryID,
+		&base.CategorySource,
+		&base.CategorizedByRuleID,
+		&base.CategorizationReason,
+		&base.CategorizedAt,
+		&base.UserComment,
+		&base.EntryTime,
+	)
+	if err == nil {
+		hasBaseline = true
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("load split baseline: %w", err)
+	}
+
+	// Resolve category preservation / conservative fallback BEFORE Level 4 lock (obeys Level 2 -> Level 4).
+	restoredCatID := base.CategoryID
+	restoredCatSrc := base.CategorySource
+	restoredRuleID := base.CategorizedByRuleID
+	restoredCatReason := base.CategorizationReason
+	restoredCatAt := base.CategorizedAt
+	if hasBaseline {
+		if base.CategoryID != nil {
+			var catArchived bool
+			catErr := tx.QueryRow(ctx, `
+				SELECT is_archived
+				FROM public.categories
+				WHERE family_id = $1 AND id = $2
+				FOR SHARE
+			`, p.FamilyID, *base.CategoryID).Scan(&catArchived)
+			if errors.Is(catErr, pgx.ErrNoRows) || (catErr == nil && catArchived) {
+				// Documented Stage 4.3 rule: archived/deleted categories cannot be re-assigned to new entries;
+				// apply Tier 5 conservative fallback (Uncategorized).
+				restoredCatID = nil
+				restoredCatSrc = "fallback"
+				restoredRuleID = nil
+				reason := "conservative fallback: original category archived or deleted prior to split removal"
+				restoredCatReason = &reason
+				now := time.Now().UTC()
+				restoredCatAt = &now
+			} else if catErr != nil {
+				return nil, fmt.Errorf("verify original baseline category: %w", catErr)
+			} else if base.CategorizedByRuleID != nil {
+				var ruleExists bool
+				if rErr := tx.QueryRow(ctx, `
+					SELECT EXISTS (
+						SELECT 1 FROM public.categorization_rules
+						WHERE family_id = $1 AND id = $2
+					)
+				`, p.FamilyID, *base.CategorizedByRuleID).Scan(&ruleExists); rErr != nil {
+					return nil, fmt.Errorf("verify original baseline rule: %w", rErr)
+				}
+				if !ruleExists {
+					restoredRuleID = nil
+				}
+			}
+		} else if base.CategorySource != "none" && base.CategorySource != "fallback" {
+			// Original category existed at split time and was deleted (ON DELETE SET NULL on baseline).
+			restoredCatID = nil
+			restoredCatSrc = "fallback"
+			restoredRuleID = nil
+			reason := "conservative fallback: original category deleted prior to split removal"
+			restoredCatReason = &reason
+			now := time.Now().UTC()
+			restoredCatAt = &now
+		}
+	}
+
+	// Level 4: lock existing accounting entries in ascending ID order
 	rows, err := tx.Query(ctx, `
 		SELECT id, bank_transaction_id, account_id, category_id, category_source,
 		       categorized_by_rule_id, categorization_reason, categorized_at,
@@ -1860,38 +2329,13 @@ func (s *MutationService) RemoveTransactionSplitsTx(
 		}, nil
 	}
 
-	// Preserve shared category only if all splits agreed on the exact same category
-	var commonCatID *uuid.UUID
-	catSrc := "none"
-	var catReason *string
-	var catAt *time.Time
-	var transferMatchID *uuid.UUID
-	entryTime := txTime.UTC()
-	defaultClass := "expense"
-	if accountAmountMinor > 0 {
-		defaultClass = "income"
-	}
-	if len(existing) > 0 {
-		entryTime = existing[0].EntryTime
-		transferMatchID = existing[0].TransferMatchID
-		if existing[0].Classification != "" {
-			defaultClass = existing[0].Classification
-		}
-		allSameCat := existing[0].CategoryID != nil
-		for i := 1; i < len(existing); i++ {
-			if existing[i].CategoryID == nil || existing[0].CategoryID == nil || *existing[i].CategoryID != *existing[0].CategoryID {
-				allSameCat = false
-				break
-			}
-		}
-		if allSameCat {
-			commonCatID = existing[0].CategoryID
-			catSrc = "manual"
-			r := "collapsed from splits"
-			catReason = &r
-			now := time.Now().UTC()
-			catAt = &now
-		}
+	// ADV-005: Legacy splits created before migration 000029 have no recorded baseline;
+	// fail explicitly with 409 SPLIT_BASELINE_MISSING instead of guessing from split rows.
+	if !hasBaseline {
+		return nil, ConflictWithCode(
+			CodeSplitBaselineMissing,
+			"cannot remove splits deterministically because pre-split baseline attributes are missing",
+		)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -1902,7 +2346,6 @@ func (s *MutationService) RemoveTransactionSplitsTx(
 	}
 
 	newID := uuid.New()
-	uid := p.UserID
 	row := tx.QueryRow(ctx, `
 		INSERT INTO public.accounting_entries (
 			id, family_id, bank_transaction_id, account_id, category_id,
@@ -1912,10 +2355,10 @@ func (s *MutationService) RemoveTransactionSplitsTx(
 			categorization_reason, categorized_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
-			$6, $7, $8, $9,
-			$10, 'household', $11, NULL,
-			FALSE, FALSE, $12, NULL,
-			$13, $14
+			NULL, $6, $7, $8,
+			$9, $10, $11, $12,
+			FALSE, FALSE, $13, $14,
+			$15, $16
 		)
 		RETURNING id, bank_transaction_id, account_id, category_id, category_source,
 		          categorized_by_rule_id, categorization_reason, categorized_at,
@@ -1923,19 +2366,31 @@ func (s *MutationService) RemoveTransactionSplitsTx(
 		          payer_user_id, beneficiary_type, entry_time, user_comment,
 		          is_split, is_manual, created_at, updated_at
 	`,
-		newID, p.FamilyID, bankTxID, accountID, commonCatID,
-		transferMatchID, accountAmountMinor, accountCurrency, defaultClass,
-		&uid, entryTime, catSrc, catReason, catAt,
+		newID, p.FamilyID, bankTxID, accountID, restoredCatID,
+		accountAmountMinor, accountCurrency, base.Classification,
+		base.PayerUserID, base.BeneficiaryType, base.EntryTime.UTC(), base.UserComment,
+		restoredCatSrc, restoredRuleID,
+		restoredCatReason, restoredCatAt,
 	)
 	collapsed, err := scanEntryMutationDTO(row)
 	if err != nil {
 		return nil, fmt.Errorf("insert collapsed accounting entry: %w", err)
 	}
 
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM public.bank_transaction_split_baselines
+		WHERE family_id = $1 AND bank_transaction_id = $2
+	`, p.FamilyID, bankTxID); err != nil {
+		return nil, fmt.Errorf("delete consumed split baseline: %w", err)
+	}
+
 	oldJSON, _ := json.Marshal(map[string]any{"removed_split_count": len(existing)})
 	newJSON, _ := json.Marshal(map[string]any{
 		"collapsed_entry_id": collapsed.ID.String(),
 		"amount_minor":       collapsed.AmountMinor,
+		"classification":     collapsed.Classification,
+		"beneficiary_type":   collapsed.BeneficiaryType,
+		"category_source":    collapsed.CategorySource,
 	})
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)
@@ -2433,7 +2888,7 @@ func (s *MutationService) UpdateCategory(
 			return NotFound("category was not found")
 		}
 		if existing.IsSystem {
-			return Forbidden("system categories cannot be modified")
+			return ForbiddenWithCode(CodeSystemCategoryImmutable, "system categories cannot be modified")
 		}
 		if existing.IsArchived {
 			return ConflictWithCode(CodeCategoryArchived, "archived categories cannot be modified")
@@ -2578,7 +3033,7 @@ func (s *MutationService) ArchiveCategory(
 			return NotFound("category was not found")
 		}
 		if existing.IsSystem {
-			return Forbidden("system categories cannot be archived")
+			return ForbiddenWithCode(CodeSystemCategoryImmutable, "system categories cannot be archived")
 		}
 		if existing.IsArchived {
 			out = existing.toDTO()

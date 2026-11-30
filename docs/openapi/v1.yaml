@@ -1092,6 +1092,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CategoryDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
@@ -1118,6 +1120,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CategoryDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
@@ -1238,6 +1242,8 @@ paths:
           $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
         '404':
           $ref: '#/components/responses/ProblemDetails'
 
@@ -1292,6 +1298,8 @@ paths:
       responses:
         '204':
           description: Rule deleted
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
@@ -1354,6 +1362,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EntryMutationDTO'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
@@ -1456,6 +1466,8 @@ paths:
       responses:
         '204':
           description: Manual transaction deleted
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
         '403':
@@ -1511,10 +1523,13 @@ paths:
           $ref: '#/components/responses/ProblemDetails'
 
     delete:
-      summary: Atomically remove splits and collapse back to a single accounting entry
+      summary: Atomically remove splits and restore the original unsplit accounting entry
       description: >
         Collapses split entries on a bank transaction back into a single is_split=false accounting entry matching
-        bank_transactions.account_amount_minor. Requires Idempotency-Key. Allowed roles: owner, partner (own accounts only).
+        bank_transactions.account_amount_minor by deterministically restoring the immutable pre-split baseline
+        from public.bank_transaction_split_baselines (applying conservative fallback only if the original category
+        was subsequently archived or deleted). Returns 409 SPLIT_BASELINE_MISSING for legacy pre-migration splits.
+        Requires Idempotency-Key. Allowed roles: owner, partner (own accounts only).
       operationId: removeTransactionSplitsV1
       tags: [Transactions]
       parameters:
@@ -2005,19 +2020,31 @@ components:
             - VALIDATION_ERROR
             - UNKNOWN_FIELD
             - TRAILING_DATA
+            - DUPLICATE_KEY
             - INVALID_UUID
             - INVALID_CURSOR
             - INVALID_PAGINATION
             - INVALID_FILTER
+            - INVALID_IDEMPOTENCY_KEY
             - UNAUTHORIZED
             - FORBIDDEN
+            - SYSTEM_CATEGORY_IMMUTABLE
             - NOT_FOUND
+            - METHOD_NOT_ALLOWED
             - CONFLICT
+            - IDEMPOTENCY_CONFLICT
+            - CATEGORY_ARCHIVED
+            - BANK_TRANSACTION_IMMUTABLE
+            - SPLIT_BASELINE_MISSING
             - PAYLOAD_TOO_LARGE
             - UNSUPPORTED_MEDIA_TYPE
             - UNPROCESSABLE_ENTITY
+            - CATEGORY_CYCLE
+            - CATEGORY_DEPTH_EXCEEDED
+            - SPLIT_SUM_MISMATCH
             - RATE_LIMITED
             - INTERNAL_ERROR
+            - NOT_IMPLEMENTED
             - SERVICE_UNAVAILABLE
         detail:
           type: string

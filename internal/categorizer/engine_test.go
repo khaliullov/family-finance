@@ -1,8 +1,10 @@
 package categorizer
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -340,5 +342,50 @@ func TestEngine_Performance1000Transactions(t *testing.T) {
 	// Note: under -race detector Go adds ~5-10x overhead; check strict 10ms without -race via generous guard or log
 	if elapsed > 100*time.Millisecond {
 		t.Fatalf("categorization of 1,000 transactions was unexpectedly slow: %v", elapsed)
+	}
+}
+
+func TestBuildRuleValidation_PriorityAndMatchLengthBoundaries(t *testing.T) {
+	famID := uuid.New()
+	usrID := uuid.New()
+	catID := uuid.New()
+	ruleID := uuid.New()
+
+	// Priority bounds 1..10000 in buildNewRule & buildUpdatedRule
+	if _, err := buildNewRule(famID, usrID, CreateRuleRequest{
+		CategoryID: catID, Priority: -1, RuleType: RuleTypeMerchantNameContains, MatchValue: "shop",
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected priority -1 to fail with ErrInvalidRule, got %v", err)
+	}
+	if _, err := buildNewRule(famID, usrID, CreateRuleRequest{
+		CategoryID: catID, Priority: MaxRulePriority + 1, RuleType: RuleTypeMerchantNameContains, MatchValue: "shop",
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected priority %d to fail with ErrInvalidRule, got %v", MaxRulePriority+1, err)
+	}
+	if r, err := buildNewRule(famID, usrID, CreateRuleRequest{
+		CategoryID: catID, Priority: MinRulePriority, RuleType: RuleTypeMerchantNameContains, MatchValue: strings.Repeat("я", MaxRuleMatchValueRunes),
+	}); err != nil || r.Priority != MinRulePriority {
+		t.Fatalf("expected min priority & 255 UTF-8 runes to succeed, got r=%+v err=%v", r, err)
+	}
+	if _, err := buildNewRule(famID, usrID, CreateRuleRequest{
+		CategoryID: catID, Priority: MaxRulePriority, RuleType: RuleTypeMerchantNameContains, MatchValue: strings.Repeat("я", MaxRuleMatchValueRunes+1),
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected 256 UTF-8 runes to fail with ErrInvalidRule, got %v", err)
+	}
+
+	if _, err := buildUpdatedRule(famID, usrID, ruleID, UpdateRuleRequest{
+		CategoryID: catID, Priority: -1, RuleType: RuleTypeMerchantNameContains, MatchValue: "shop",
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected updated priority -1 to fail with ErrInvalidRule, got %v", err)
+	}
+	if _, err := buildUpdatedRule(famID, usrID, ruleID, UpdateRuleRequest{
+		CategoryID: catID, Priority: MaxRulePriority + 1, RuleType: RuleTypeMerchantNameContains, MatchValue: "shop",
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected updated priority %d to fail with ErrInvalidRule, got %v", MaxRulePriority+1, err)
+	}
+	if _, err := buildUpdatedRule(famID, usrID, ruleID, UpdateRuleRequest{
+		CategoryID: catID, Priority: 100, RuleType: RuleTypeMerchantNameContains, MatchValue: strings.Repeat("a", MaxRuleMatchValueRunes+1),
+	}); !errors.Is(err, ErrInvalidRule) {
+		t.Fatalf("expected updated 256 chars match_value to fail with ErrInvalidRule, got %v", err)
 	}
 }

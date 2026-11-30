@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -102,7 +103,7 @@ type setEntryCategoryRequest struct {
 
 type createRuleHTTPRequest struct {
 	CategoryID         uuid.UUID  `json:"category_id"`
-	Priority           int        `json:"priority,omitempty"`
+	Priority           *int       `json:"priority,omitempty"`
 	Scope              string     `json:"scope,omitempty"`
 	AccountID          *uuid.UUID `json:"account_id,omitempty"`
 	Direction          string     `json:"direction,omitempty"`
@@ -256,15 +257,34 @@ func (h *MutationHandler) HandleCreateRule(w http.ResponseWriter, r *http.Reques
 		}))
 		return
 	}
+	priority := 100
+	if req.Priority != nil {
+		if *req.Priority < categorizer.MinRulePriority || *req.Priority > categorizer.MaxRulePriority {
+			WriteError(w, r, UnprocessableEntity("invalid rule priority", FieldError{
+				Name:   "priority",
+				Reason: fmt.Sprintf("must be between %d and %d", categorizer.MinRulePriority, categorizer.MaxRulePriority),
+			}))
+			return
+		}
+		priority = *req.Priority
+	}
+	trimmedMatch := strings.TrimSpace(req.MatchValue)
+	if len([]rune(trimmedMatch)) > categorizer.MaxRuleMatchValueRunes {
+		WriteError(w, r, UnprocessableEntity("invalid rule match value", FieldError{
+			Name:   "match_value",
+			Reason: fmt.Sprintf("must be at most %d characters", categorizer.MaxRuleMatchValueRunes),
+		}))
+		return
+	}
 
 	domainReq := categorizer.CreateRuleRequest{
 		CategoryID:         req.CategoryID,
-		Priority:           req.Priority,
+		Priority:           priority,
 		Scope:              categorizer.RuleScope(strings.ToLower(strings.TrimSpace(req.Scope))),
 		AccountID:          req.AccountID,
 		Direction:          categorizer.RuleDirection(strings.ToLower(strings.TrimSpace(req.Direction))),
 		RuleType:           categorizer.RuleType(strings.ToLower(strings.TrimSpace(req.RuleType))),
-		MatchValue:         strings.TrimSpace(req.MatchValue),
+		MatchValue:         trimmedMatch,
 		MinAmountMinor:     req.MinAmountMinor,
 		MaxAmountMinor:     req.MaxAmountMinor,
 		Currency:           req.Currency,
@@ -279,13 +299,17 @@ func (h *MutationHandler) HandleCreateRule(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.CreateRuleTx(r.Context(), tx, p, domainReq)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusCreated, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+			return h.svc.AuthorizeCreateRuleReplayTx(r.Context(), tx, p, domainReq.AccountID, cachedBody)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.CreateRuleTx(r.Context(), tx, p, domainReq)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusCreated, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -389,13 +413,17 @@ func (h *MutationHandler) HandleCreateManualTransaction(w http.ResponseWriter, r
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.CreateManualTransactionTx(r.Context(), tx, p, input)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusCreated, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+			return h.svc.AuthorizeCreateManualTransactionReplayTx(r.Context(), tx, p, input, cachedBody)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.CreateManualTransactionTx(r.Context(), tx, p, input)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusCreated, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -502,13 +530,17 @@ func (h *MutationHandler) HandleReplaceTransactionSplits(w http.ResponseWriter, 
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.ReplaceTransactionSplitsTx(r.Context(), tx, p, bankTxID, req.Splits)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusOK, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+			return h.svc.AuthorizeBankTxSplitsReplayTx(r.Context(), tx, p, bankTxID, req.Splits, cachedBody)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.ReplaceTransactionSplitsTx(r.Context(), tx, p, bankTxID, req.Splits)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusOK, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -541,13 +573,17 @@ func (h *MutationHandler) HandleRemoveTransactionSplits(w http.ResponseWriter, r
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.RemoveTransactionSplitsTx(r.Context(), tx, p, bankTxID)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusOK, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+			return h.svc.AuthorizeBankTxSplitsReplayTx(r.Context(), tx, p, bankTxID, nil, cachedBody)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.RemoveTransactionSplitsTx(r.Context(), tx, p, bankTxID)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusOK, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -582,13 +618,17 @@ func (h *MutationHandler) HandleConfirmTransfer(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.ConfirmTransferTx(r.Context(), tx, p, matchID)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusOK, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, _ json.RawMessage) error {
+			return h.svc.AuthorizeTransferMatchReplayTx(r.Context(), tx, p, matchID)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.ConfirmTransferTx(r.Context(), tx, p, matchID)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusOK, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -628,13 +668,17 @@ func (h *MutationHandler) HandleRejectTransfer(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.RejectTransferTx(r.Context(), tx, p, matchID, req.Reason)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusOK, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, _ json.RawMessage) error {
+			return h.svc.AuthorizeTransferMatchReplayTx(r.Context(), tx, p, matchID)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.RejectTransferTx(r.Context(), tx, p, matchID, req.Reason)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusOK, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -674,13 +718,17 @@ func (h *MutationHandler) HandleManualLinkTransfer(w http.ResponseWriter, r *htt
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.ManualLinkTransferTx(r.Context(), tx, p, domainReq)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusCreated, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, cachedBody json.RawMessage) error {
+			return h.svc.AuthorizeManualLinkTransferReplayTx(r.Context(), tx, p, domainReq.SourceBankTransactionID, domainReq.DestinationBankTransactionID, cachedBody)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.ManualLinkTransferTx(r.Context(), tx, p, domainReq)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusCreated, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -735,13 +783,17 @@ func (h *MutationHandler) HandleCreateCategory(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash, func(tx pgx.Tx) (int, any, error) {
-		dto, err := h.svc.CreateCategoryTx(r.Context(), tx, p, req)
-		if err != nil {
-			return 0, nil, err
-		}
-		return http.StatusCreated, dto, nil
-	})
+	outcome, err := h.idemp.Execute(r.Context(), p, routeKey, keyHash, reqHash,
+		func(tx pgx.Tx, _ int, _ json.RawMessage) error {
+			return h.svc.AuthorizeCreateCategoryReplayTx(r.Context(), tx, p)
+		},
+		func(tx pgx.Tx) (int, any, error) {
+			dto, err := h.svc.CreateCategoryTx(r.Context(), tx, p, req)
+			if err != nil {
+				return 0, nil, err
+			}
+			return http.StatusCreated, dto, nil
+		})
 	if err != nil {
 		WriteError(w, r, err)
 		return

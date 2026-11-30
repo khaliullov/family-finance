@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestValidateIdempotencyKey_BoundariesAndASCII(t *testing.T) {
@@ -293,5 +297,52 @@ func TestManualTransactionValidators(t *testing.T) {
 	_, _, _, normColor, err := validateCategoryFields("Test", "expense", nil, &okColor)
 	if err != nil || normColor == nil || *normColor != "#2ECC71" {
 		t.Fatalf("expected normalized #2ECC71, got %v (err=%v)", normColor, err)
+	}
+}
+
+func TestStage43P2RemediationUnit(t *testing.T) {
+	// ADV-002: SQLSTATE 22001 maps deterministically to 422 UnprocessableEntity
+	mapped22001 := MapDomainError(&pgconn.PgError{Code: "22001", Message: "value too long for type character varying(255)"})
+	if mapped22001.Status != http.StatusUnprocessableEntity || mapped22001.Code != CodeUnprocessableEntity {
+		t.Fatalf("expected 422 UNPROCESSABLE_ENTITY for SQLSTATE 22001, got %d %s", mapped22001.Status, mapped22001.Code)
+	}
+
+	// ADV-003: ForbiddenWithCode & AllProblemCodes include SYSTEM_CATEGORY_IMMUTABLE and SPLIT_BASELINE_MISSING
+	sysErr := ForbiddenWithCode(CodeSystemCategoryImmutable, "system categories cannot be modified")
+	if sysErr.Problem.Status != http.StatusForbidden || sysErr.Problem.Code != CodeSystemCategoryImmutable {
+		t.Fatalf("unexpected ForbiddenWithCode result: %+v", sysErr.Problem)
+	}
+	codeSet := make(map[string]bool)
+	for _, c := range AllProblemCodes() {
+		codeSet[c] = true
+	}
+	for _, required := range []string{CodeSystemCategoryImmutable, CodeSplitBaselineMissing, CodeInvalidIdempotencyKey, CodeIdempotencyConflict} {
+		if !codeSet[required] {
+			t.Fatalf("AllProblemCodes missing %q", required)
+		}
+	}
+
+	// ADV-001: Cleanup scheduler clamping & nil-pool safe lifecycle
+	sched := NewIdempotencyCleanupScheduler(nil, -1, 5000, nil)
+	if sched.interval != DefaultIdempotencyCleanupInterval || sched.batchSize != MaxIdempotencyCleanupBatch {
+		t.Fatalf("unexpected clamped scheduler settings: interval=%v batch=%d", sched.interval, sched.batchSize)
+	}
+	schedZero := NewIdempotencyCleanupScheduler(nil, 0, 0, nil)
+	if schedZero.batchSize != DefaultIdempotencyCleanupBatch {
+		t.Fatalf("expected default batch %d for 0, got %d", DefaultIdempotencyCleanupBatch, schedZero.batchSize)
+	}
+	sched.Start(context.Background())
+	sched.Stop()
+	if _, err := sched.RunOnce(context.Background()); err == nil {
+		t.Fatalf("expected RunOnce on nil workerPool to fail cleanly")
+	}
+
+	// ADV-004: IdempotencyStore requires non-nil ReplayAuthorizer
+	store := NewIdempotencyStore(nil, 0)
+	_, err := store.Execute(context.Background(), Principal{UserID: uuid.New(), FamilyID: uuid.New()}, "POST /api/v1/rules", strings.Repeat("a", 64), strings.Repeat("b", 64), nil, func(tx pgx.Tx) (int, any, error) {
+		return http.StatusOK, json.RawMessage(`{}`), nil
+	})
+	if err == nil {
+		t.Fatalf("expected nil pool / nil authorizer to fail cleanly")
 	}
 }

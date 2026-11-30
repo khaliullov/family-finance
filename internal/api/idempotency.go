@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,16 +34,80 @@ const (
 	// DefaultIdempotencyTTL defines the default 24-hour retention window for committed idempotency records.
 	DefaultIdempotencyTTL = 24 * time.Hour
 
+	// DefaultIdempotencyCleanupInterval controls how often expired idempotency keys are purged.
+	DefaultIdempotencyCleanupInterval = 5 * time.Minute
+	// DefaultIdempotencyCleanupBatch bounds per-batch deletion for queue_sec.purge_expired_idempotency_keys.
+	DefaultIdempotencyCleanupBatch = 200
+	// MaxIdempotencyCleanupBatch is the hard upper bound enforced by queue_sec.purge_expired_idempotency_keys.
+	MaxIdempotencyCleanupBatch = 1000
+
 	// Stage 4.3 machine-readable RFC 7807 error codes.
 	CodeInvalidIdempotencyKey   = "INVALID_IDEMPOTENCY_KEY"
 	CodeIdempotencyConflict     = "IDEMPOTENCY_CONFLICT"
 	CodeCategoryArchived        = "CATEGORY_ARCHIVED"
 	CodeSystemCategoryImmutable = "SYSTEM_CATEGORY_IMMUTABLE"
 	CodeBankTxImmutable         = "BANK_TRANSACTION_IMMUTABLE"
+	CodeSplitBaselineMissing    = "SPLIT_BASELINE_MISSING"
 	CodeCategoryCycle           = "CATEGORY_CYCLE"
 	CodeCategoryDepthExceeded   = "CATEGORY_DEPTH_EXCEEDED"
 	CodeSplitSumMismatch        = "SPLIT_SUM_MISMATCH"
 )
+
+// AllProblemCodes returns the canonical complete list of RFC 7807 error codes emitted by the API.
+// Used by OpenAPI contract tests to prevent schema drift.
+func AllProblemCodes() []string {
+	return []string{
+		CodeBadRequest,
+		CodeValidationError,
+		CodeUnknownField,
+		CodeTrailingData,
+		CodeDuplicateKey,
+		CodeInvalidUUID,
+		CodeInvalidCursor,
+		CodeInvalidPagination,
+		CodeInvalidFilter,
+		CodeInvalidIdempotencyKey,
+		CodeUnauthorized,
+		CodeForbidden,
+		CodeSystemCategoryImmutable,
+		CodeNotFound,
+		CodeMethodNotAllowed,
+		CodeConflict,
+		CodeIdempotencyConflict,
+		CodeCategoryArchived,
+		CodeBankTxImmutable,
+		CodeSplitBaselineMissing,
+		CodePayloadTooLarge,
+		CodeUnsupportedMediaType,
+		CodeUnprocessableEntity,
+		CodeCategoryCycle,
+		CodeCategoryDepthExceeded,
+		CodeSplitSumMismatch,
+		CodeRateLimited,
+		CodeInternalError,
+		CodeNotImplemented,
+		CodeServiceUnavailable,
+	}
+}
+
+// ForbiddenWithCode constructs a 403 Forbidden RFC 7807 APIError with a specific machine-readable code.
+func ForbiddenWithCode(code, detail string) *APIError {
+	if code == "" {
+		code = CodeForbidden
+	}
+	if detail == "" {
+		detail = "access to this resource or action is forbidden"
+	}
+	return &APIError{
+		Problem: Problem{
+			Type:   "https://familyfinance.local/errors/forbidden",
+			Title:  "Forbidden",
+			Status: http.StatusForbidden,
+			Code:   code,
+			Detail: detail,
+		},
+	}
+}
 
 // ConflictWithCode constructs a 409 Conflict RFC 7807 APIError with a specific machine-readable code.
 func ConflictWithCode(code, detail string) *APIError {
@@ -308,9 +374,15 @@ func NewIdempotencyStore(pool *pgxpool.Pool, ttl time.Duration) *IdempotencyStor
 	}
 }
 
+// ReplayAuthorizer re-evaluates current user, role, family membership, and resource ownership
+// inside the active transaction BEFORE a cached idempotent response or payload conflict is returned.
+type ReplayAuthorizer func(tx pgx.Tx, cachedStatus int, cachedBody json.RawMessage) error
+
 // Execute runs fn inside a tenant-and-user-scoped PostgreSQL transaction atomically linked to
 // public.idempotency_keys under an exact-scope transaction advisory lock:
 //   - Acquires pg_advisory_xact_lock BEFORE any financial mutation lock (Level 0 lock order).
+//   - Requires non-nil authorizeReplay and evaluates current authorization BEFORE returning cached data
+//     or revealing idempotency conflicts.
 //   - Replays unexpired identical requests (StatusCode + sanitized Body + Replayed=true).
 //   - Rejects unexpired mismatched requests with 409 IDEMPOTENCY_CONFLICT.
 //   - Deletes expired keys inside the same transaction and executes fresh.
@@ -319,6 +391,7 @@ func (s *IdempotencyStore) Execute(
 	ctx context.Context,
 	p Principal,
 	routeKey, keyHash, requestHash string,
+	authorizeReplay ReplayAuthorizer,
 	fn func(tx pgx.Tx) (statusCode int, responseDTO any, err error),
 ) (IdempotencyOutcome, error) {
 	if s == nil || s.pool == nil {
@@ -326,6 +399,9 @@ func (s *IdempotencyStore) Execute(
 	}
 	if p.FamilyID == uuid.Nil || p.UserID == uuid.Nil {
 		return IdempotencyOutcome{}, Unauthorized("authentication and verified family membership required")
+	}
+	if authorizeReplay == nil || fn == nil {
+		return IdempotencyOutcome{}, InternalError()
 	}
 	if strings.TrimSpace(routeKey) == "" || len(keyHash) != 64 || len(requestHash) != 64 {
 		return IdempotencyOutcome{}, BadRequest(CodeInvalidIdempotencyKey, "invalid idempotency scope parameters")
@@ -368,6 +444,12 @@ func (s *IdempotencyStore) Execute(
 
 		if err == nil {
 			if !isExpired {
+				copiedBody := json.RawMessage(append([]byte(nil), storedBody...))
+				// Re-evaluate live authorization BEFORE checking payload conflict or returning cached data
+				// so revoked callers receive 403/404 and learn nothing about prior key usage.
+				if err := authorizeReplay(tx, int(storedStatus), copiedBody); err != nil {
+					return err
+				}
 				if storedReqHash != requestHash {
 					return ConflictWithCode(
 						CodeIdempotencyConflict,
@@ -376,7 +458,7 @@ func (s *IdempotencyStore) Execute(
 				}
 				outcome = IdempotencyOutcome{
 					StatusCode: int(storedStatus),
-					Body:       json.RawMessage(append([]byte(nil), storedBody...)),
+					Body:       copiedBody,
 					Replayed:   true,
 				}
 				return nil
@@ -482,4 +564,125 @@ func WriteIdempotentResponse(w http.ResponseWriter, outcome IdempotencyOutcome) 
 	w.WriteHeader(outcome.StatusCode)
 	_, _ = w.Write(outcome.Body)
 	_, _ = w.Write([]byte("\n"))
+}
+
+// IdempotencyCleanupScheduler periodically invokes queue_sec.purge_expired_idempotency_keys
+// using the least-privilege worker pool without overlapping executions or goroutine leaks.
+type IdempotencyCleanupScheduler struct {
+	workerPool *pgxpool.Pool
+	interval   time.Duration
+	batchSize  int
+	logger     *slog.Logger
+
+	mu      sync.Mutex
+	runMu   sync.Mutex
+	running bool
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+}
+
+// NewIdempotencyCleanupScheduler constructs a bounded periodic cleanup scheduler backed by workerPool.
+func NewIdempotencyCleanupScheduler(
+	workerPool *pgxpool.Pool,
+	interval time.Duration,
+	batchSize int,
+	logger *slog.Logger,
+) *IdempotencyCleanupScheduler {
+	if interval <= 0 {
+		interval = DefaultIdempotencyCleanupInterval
+	}
+	if batchSize <= 0 {
+		batchSize = DefaultIdempotencyCleanupBatch
+	}
+	if batchSize > MaxIdempotencyCleanupBatch {
+		batchSize = MaxIdempotencyCleanupBatch
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &IdempotencyCleanupScheduler{
+		workerPool: workerPool,
+		interval:   interval,
+		batchSize:  batchSize,
+		logger:     logger,
+	}
+}
+
+// Start begins periodic bounded expired-key cleanup tied to ctx and Stop().
+// Calling Start while already running is a safe no-op.
+func (s *IdempotencyCleanupScheduler) Start(ctx context.Context) {
+	if s == nil || s.workerPool == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return
+	}
+	s.running = true
+	s.stopCh = make(chan struct{})
+	stopCh := s.stopCh
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(s.interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				tickCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				deleted, err := s.RunOnce(tickCtx)
+				cancel()
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						s.logger.Warn("idempotency_cleanup_failed", slog.String("error", err.Error()))
+					}
+					continue
+				}
+				if deleted > 0 {
+					s.logger.Info("idempotency_cleanup_purged", slog.Int64("deleted_count", deleted))
+				}
+			}
+		}
+	}()
+}
+
+// Stop signals the cleanup loop to exit and waits for any in-flight batch to complete.
+func (s *IdempotencyCleanupScheduler) Stop() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.running {
+		s.mu.Unlock()
+		return
+	}
+	s.running = false
+	close(s.stopCh)
+	s.mu.Unlock()
+
+	s.wg.Wait()
+}
+
+// RunOnce executes a single bounded cleanup batch via queue_sec.purge_expired_idempotency_keys.
+// Overlapping invocations serialize safely on runMu and SKIP LOCKED in PostgreSQL.
+func (s *IdempotencyCleanupScheduler) RunOnce(ctx context.Context) (int64, error) {
+	if s == nil || s.workerPool == nil {
+		return 0, ServiceUnavailable("worker database pool is unavailable")
+	}
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
+	var deleted int64
+	if err := s.workerPool.QueryRow(ctx, `SELECT queue_sec.purge_expired_idempotency_keys($1)`, s.batchSize).Scan(&deleted); err != nil {
+		return 0, fmt.Errorf("purge expired idempotency keys: %w", err)
+	}
+	return deleted, nil
 }

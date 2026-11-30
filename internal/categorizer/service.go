@@ -27,10 +27,22 @@ func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
 }
 
+const (
+	// MinRulePriority is the inclusive lower bound for categorization rule priority.
+	MinRulePriority = 1
+	// MaxRulePriority is the inclusive upper bound for categorization rule priority.
+	MaxRulePriority = 10000
+	// MaxRuleMatchValueRunes matches public.categorization_rules.match_value VARCHAR(255).
+	MaxRuleMatchValueRunes = 255
+)
+
 func buildNewRule(familyID, userID uuid.UUID, req CreateRuleRequest) (Rule, error) {
 	priority := req.Priority
 	if priority == 0 {
 		priority = 100
+	}
+	if priority < MinRulePriority || priority > MaxRulePriority {
+		return Rule{}, fmt.Errorf("%w: priority must be between %d and %d", ErrInvalidRule, MinRulePriority, MaxRulePriority)
 	}
 	scope := req.Scope
 	if scope == "" {
@@ -51,6 +63,11 @@ func buildNewRule(familyID, userID uuid.UUID, req CreateRuleRequest) (Rule, erro
 		curPtr = &up
 	}
 
+	mv := strings.TrimSpace(req.MatchValue)
+	if len([]rune(mv)) > MaxRuleMatchValueRunes {
+		return Rule{}, fmt.Errorf("%w: match_value exceeds maximum length of %d characters", ErrInvalidRule, MaxRuleMatchValueRunes)
+	}
+
 	rule := Rule{
 		ID:              uuid.New(),
 		FamilyID:        familyID,
@@ -61,7 +78,7 @@ func buildNewRule(familyID, userID uuid.UUID, req CreateRuleRequest) (Rule, erro
 		AccountID:       req.AccountID,
 		Direction:       dir,
 		RuleType:        req.RuleType,
-		MatchValue:      strings.TrimSpace(req.MatchValue),
+		MatchValue:      mv,
 		MinAmountMinor:  req.MinAmountMinor,
 		MaxAmountMinor:  req.MaxAmountMinor,
 		Currency:        curPtr,
@@ -219,6 +236,9 @@ func buildUpdatedRule(familyID, userID, ruleID uuid.UUID, req UpdateRuleRequest)
 	if priority == 0 {
 		priority = 100
 	}
+	if priority < MinRulePriority || priority > MaxRulePriority {
+		return Rule{}, fmt.Errorf("%w: priority must be between %d and %d", ErrInvalidRule, MinRulePriority, MaxRulePriority)
+	}
 	scope := req.Scope
 	if scope == "" {
 		scope = RuleScopeFamily
@@ -233,6 +253,11 @@ func buildUpdatedRule(familyID, userID, ruleID uuid.UUID, req UpdateRuleRequest)
 		curPtr = &up
 	}
 
+	mv := strings.TrimSpace(req.MatchValue)
+	if len([]rune(mv)) > MaxRuleMatchValueRunes {
+		return Rule{}, fmt.Errorf("%w: match_value exceeds maximum length of %d characters", ErrInvalidRule, MaxRuleMatchValueRunes)
+	}
+
 	candidate := Rule{
 		ID:              ruleID,
 		FamilyID:        familyID,
@@ -243,7 +268,7 @@ func buildUpdatedRule(familyID, userID, ruleID uuid.UUID, req UpdateRuleRequest)
 		AccountID:       req.AccountID,
 		Direction:       dir,
 		RuleType:        req.RuleType,
-		MatchValue:      strings.TrimSpace(req.MatchValue),
+		MatchValue:      mv,
 		MinAmountMinor:  req.MinAmountMinor,
 		MaxAmountMinor:  req.MaxAmountMinor,
 		Currency:        curPtr,

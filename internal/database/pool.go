@@ -121,7 +121,7 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
-		"staged_lifecycle_overrides", "idempotency_keys",
+		"staged_lifecycle_overrides", "idempotency_keys", "bank_transaction_split_baselines",
 	}
 	rows, err := pool.Query(ctx, `
 		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
@@ -282,7 +282,33 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("SECURITY VIOLATION: application pool role %q must NOT have UPDATE on public.idempotency_keys", rolName)
 	}
 
-	// 8. Assert application role cannot claim worker jobs
+	// 7c. Assert least-privilege grants & fail-closed RLS on public.bank_transaction_split_baselines
+	var splitBaseCount int
+	err = pool.QueryRow(ctx, "SELECT count(*) FROM public.bank_transaction_split_baselines").Scan(&splitBaseCount)
+	if err != nil {
+		return fmt.Errorf("security validation control query on bank_transaction_split_baselines failed: %w", err)
+	}
+	if splitBaseCount > 0 {
+		return fmt.Errorf("%w: role %q bypassed RLS (returned %d bank_transaction_split_baselines without tenant context)",
+			ErrSuperuserProhibited, rolName, splitBaseCount)
+	}
+	for _, priv := range []string{"SELECT", "INSERT", "DELETE"} {
+		var hasPriv bool
+		err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.bank_transaction_split_baselines', $1)", priv).Scan(&hasPriv)
+		if err != nil || !hasPriv {
+			return fmt.Errorf("application pool role %q missing required %s privilege on public.bank_transaction_split_baselines", rolName, priv)
+		}
+	}
+	var canUpdateSplitBase bool
+	err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.bank_transaction_split_baselines', 'UPDATE')").Scan(&canUpdateSplitBase)
+	if err != nil {
+		return fmt.Errorf("failed to check UPDATE privilege on public.bank_transaction_split_baselines: %w", err)
+	}
+	if canUpdateSplitBase {
+		return fmt.Errorf("SECURITY VIOLATION: application pool role %q must NOT have UPDATE on public.bank_transaction_split_baselines", rolName)
+	}
+
+	// 8. Assert application role cannot claim worker jobs or execute worker cleanup functions
 	var canClaimWorkerJob bool
 	err = pool.QueryRow(ctx, `
 		SELECT CASE 
@@ -296,6 +322,24 @@ func ValidatePoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if canClaimWorkerJob {
 		return fmt.Errorf("application pool role %q must NOT have EXECUTE on queue_sec.claim_next_worker_job", rolName)
+	}
+
+	var canPurgeIdemp bool
+	err = pool.QueryRow(ctx, `
+		SELECT COALESCE(BOOL_OR(
+			has_function_privilege(CURRENT_USER, p.oid, 'EXECUTE')
+			OR has_function_privilege('public', p.oid, 'EXECUTE')
+		), false)
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'queue_sec'
+		  AND p.proname = 'purge_expired_idempotency_keys'
+	`).Scan(&canPurgeIdemp)
+	if err != nil {
+		return fmt.Errorf("failed to check idempotency purge privilege: %w", err)
+	}
+	if canPurgeIdemp {
+		return fmt.Errorf("SECURITY VIOLATION: application pool role %q and PUBLIC must NOT have EXECUTE on queue_sec.purge_expired_idempotency_keys", rolName)
 	}
 
 	return nil
@@ -377,7 +421,7 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		"categories", "categorization_rules", "transfer_matches",
 		"transfer_rejections", "statement_imports", "audit_logs",
 		"worker_jobs", "user_sessions", "reconciliation_discrepancies",
-		"staged_lifecycle_overrides", "idempotency_keys",
+		"staged_lifecycle_overrides", "idempotency_keys", "bank_transaction_split_baselines",
 	}
 	var unforcedCount int
 	err = pool.QueryRow(ctx, `
@@ -463,6 +507,21 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		if hasIdempPriv {
 			return fmt.Errorf("SECURITY VIOLATION: worker role %q must NOT have %s on public.idempotency_keys", rolName, priv)
 		}
+
+		var hasSplitBasePriv bool
+		err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.bank_transaction_split_baselines', $1)", priv).Scan(&hasSplitBasePriv)
+		if err != nil {
+			return fmt.Errorf("failed to check worker %s privilege on public.bank_transaction_split_baselines: %w", priv, err)
+		}
+		if hasSplitBasePriv {
+			return fmt.Errorf("SECURITY VIOLATION: worker role %q must NOT have %s on public.bank_transaction_split_baselines", rolName, priv)
+		}
+	}
+
+	var canPurgeIdemp bool
+	err = pool.QueryRow(ctx, "SELECT has_function_privilege(CURRENT_USER, 'queue_sec.purge_expired_idempotency_keys(int)', 'EXECUTE')").Scan(&canPurgeIdemp)
+	if err != nil || !canPurgeIdemp {
+		return fmt.Errorf("worker role %q missing EXECUTE on queue_sec.purge_expired_idempotency_keys", rolName)
 	}
 
 	// 8. Control queries: verify fail-closed deny-all when tenant context is unset
@@ -921,6 +980,43 @@ func getExpectedRLSPolicies() map[string]ExpectedRLSPolicy {
 		{
 			TableName:  "idempotency_keys",
 			PolicyName: "rls_idempotency_keys_app",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_app"},
+			Cmd:        "ALL",
+			Qual:       "(family_id = get_current_family_id())",
+			WithCheck:  "(family_id = get_current_family_id())",
+		},
+		{
+			TableName:  "idempotency_keys",
+			PolicyName: "rls_idempotency_keys_cleanup_select",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_queue_definer"},
+			Cmd:        "SELECT",
+			Qual:       "(expires_at <= now())",
+			WithCheck:  "",
+		},
+		{
+			TableName:  "idempotency_keys",
+			PolicyName: "rls_idempotency_keys_cleanup_delete",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_queue_definer"},
+			Cmd:        "DELETE",
+			Qual:       "(expires_at <= now())",
+			WithCheck:  "",
+		},
+		{
+			TableName:  "idempotency_keys",
+			PolicyName: "rls_idempotency_keys_cleanup_lock",
+			Permissive: "PERMISSIVE",
+			Roles:      []string{"family_queue_definer"},
+			Cmd:        "UPDATE",
+			Qual:       "(expires_at <= now())",
+			WithCheck:  "false",
+		},
+		// 19. bank_transaction_split_baselines
+		{
+			TableName:  "bank_transaction_split_baselines",
+			PolicyName: "rls_split_baselines_app",
 			Permissive: "PERMISSIVE",
 			Roles:      []string{"family_app"},
 			Cmd:        "ALL",

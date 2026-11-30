@@ -155,6 +155,15 @@ func main() {
 	worker.Start(workerCtx)
 	log.Println("[INFO] Background queue worker successfully started.")
 
+	cleanupScheduler := api.NewIdempotencyCleanupScheduler(
+		workerPool,
+		api.DefaultIdempotencyCleanupInterval,
+		api.DefaultIdempotencyCleanupBatch,
+		slog.Default(),
+	)
+	cleanupScheduler.Start(workerCtx)
+	log.Println("[INFO] Bounded expired idempotency key cleanup scheduler successfully started.")
+
 	// 7. Configure HTTP Server with strict timeouts
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -201,9 +210,10 @@ func main() {
 		log.Println("[INFO] HTTP server drained and stopped cleanly.")
 	}
 
+	cleanupScheduler.Stop()
 	worker.Stop()
 	workerCancel()
-	log.Println("[INFO] Background worker stopped cleanly.")
+	log.Println("[INFO] Background worker and cleanup scheduler stopped cleanly.")
 
 	log.Println("[INFO] Server shutdown complete. Goodbye.")
 }
