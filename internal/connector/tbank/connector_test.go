@@ -57,8 +57,16 @@ func TestPersonalConnector_EndToEndIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if conn.ProviderCode() != tbank.ProviderCodeDefault {
-		t.Errorf("ProviderCode = %q; want %q", conn.ProviderCode(), tbank.ProviderCodeDefault)
+	if conn.ProviderCode() != tbank.ProviderCodePersonal {
+		t.Errorf("ProviderCode = %q; want %q", conn.ProviderCode(), tbank.ProviderCodePersonal)
+	}
+	registry := connector.NewRegistry()
+	registry.Register(conn)
+	if resolved, err := registry.Get(tbank.ProviderCodePersonal); err != nil || resolved != conn {
+		t.Errorf("registry.Get(%q) failed: %v", tbank.ProviderCodePersonal, err)
+	}
+	if resolved, err := registry.Get(tbank.ProviderCodeDefault); err != nil || resolved != conn {
+		t.Errorf("registry.Get(%q) failed: %v", tbank.ProviderCodeDefault, err)
 	}
 
 	familyID := uuid.New()

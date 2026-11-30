@@ -1794,24 +1794,101 @@ paths:
       summary: List staged and promoted statement import batches
       operationId: listStatementImports
       tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: account_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [uploaded, parsing, staged, approved, promoting, committed, rejected, cancelled, failed]
       responses:
         '200':
           description: Statement import batches
-        '401':
-          $ref: '#/components/responses/ProblemDetails'
-    post:
-      summary: Upload a bank statement file for staging and deduplication preview
-      operationId: uploadStatementImport
-      tags: [StatementImports]
-      responses:
-        '201':
-          description: Statement batch staged
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportHistoryResponse'
         '400':
           $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+    post:
+      summary: Upload a bank statement file for staging and deduplication preview
+      description: >
+        Uploads a bank statement CSV file (maximum 10 MiB) into immutable document storage,
+        parses rows safely without executing formulas, computes closing balance reconciliation,
+        and stages rows for manual review and deduplication preview. Requires owner or partner role.
+      operationId: uploadStatementImport
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/XFamilyID'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [account_id, file]
+              properties:
+                account_id:
+                  type: string
+                  format: uuid
+                  description: Target family bank account ID for statement import.
+                file:
+                  type: string
+                  format: binary
+                  description: Bank statement CSV file (maximum 10 MiB / 10485760 bytes).
+                bank_format:
+                  type: string
+                  description: Optional parser format identifier (e.g. tbank_csv_v1).
+                  example: "tbank_csv_v1"
+      responses:
+        '201':
+          description: Statement batch staged
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
         '413':
           $ref: '#/components/responses/ProblemDetails'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /imports/{id}:
     get:
@@ -1820,10 +1897,22 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
       responses:
         '200':
           description: Import batch details
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
           $ref: '#/components/responses/ProblemDetails'
         '404':
           $ref: '#/components/responses/ProblemDetails'
@@ -1835,12 +1924,69 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
       responses:
         '200':
           description: Staged rows preview
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportPreviewResponse'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
         '404':
+          $ref: '#/components/responses/ProblemDetails'
+
+  /imports/{id}/rows/{row_id}:
+    patch:
+      summary: Update review resolution, category, or operation type for a staged import row
+      description: >
+        Modifies a single staged row during batch review and increments batch_revision to invalidate
+        stale approvals. Setting a manual settlement/cancellation override requires override_reason
+        and target validation on the active account. Requires owner or partner role.
+      operationId: updateStagedImportRow
+      tags: [StatementImports]
+      parameters:
+        - $ref: '#/components/parameters/ResourceUUID'
+        - name: row_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/XFamilyID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStagedRowRequest'
+      responses:
+        '200':
+          description: Updated import batch summary
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
+        '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
+        '409':
           $ref: '#/components/responses/ProblemDetails'
 
   /imports/{id}/approve:
@@ -1850,12 +1996,34 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApproveBatchRequest'
       responses:
         '200':
           description: Batch approved
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
         '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
           $ref: '#/components/responses/ProblemDetails'
 
   /imports/{id}/promote:
@@ -1865,12 +2033,28 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
       responses:
         '200':
           description: Batch promoted
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PromotionResult'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
           $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
+          $ref: '#/components/responses/ProblemDetails'
         '409':
+          $ref: '#/components/responses/ProblemDetails'
+        '422':
           $ref: '#/components/responses/ProblemDetails'
 
   /imports/{id}/cancel:
@@ -1880,10 +2064,24 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
       responses:
         '200':
           description: Batch cancelled
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
           $ref: '#/components/responses/ProblemDetails'
         '409':
           $ref: '#/components/responses/ProblemDetails'
@@ -1895,10 +2093,30 @@ paths:
       tags: [StatementImports]
       parameters:
         - $ref: '#/components/parameters/ResourceUUID'
+        - $ref: '#/components/parameters/XFamilyID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconciliationOverrideRequest'
       responses:
         '200':
           description: Override recorded
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSummary'
+        '400':
+          $ref: '#/components/responses/ProblemDetails'
         '401':
+          $ref: '#/components/responses/ProblemDetails'
+        '403':
+          $ref: '#/components/responses/ProblemDetails'
+        '404':
           $ref: '#/components/responses/ProblemDetails'
         '409':
           $ref: '#/components/responses/ProblemDetails'
@@ -3592,3 +3810,298 @@ components:
         color:
           type: [string, "null"]
           pattern: '^#[0-9A-Fa-f]{6}$'
+
+    ImportSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - import_id
+        - account_id
+        - status
+        - batch_revision
+        - source_format
+        - parser_version
+        - original_filename
+        - total_rows
+        - eligible_rows
+        - duplicate_rows
+        - pending_rows
+        - cancelled_rows
+        - transfer_candidates
+        - refund_candidates
+        - ambiguous_rows
+        - already_promoted_rows
+        - discrepancy_count
+        - reconciliation_status
+        - created_at
+        - updated_at
+      properties:
+        import_id:
+          type: string
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [uploaded, parsing, staged, approved, promoting, committed, rejected, cancelled, failed]
+        batch_revision:
+          type: integer
+          minimum: 1
+        approved_batch_revision:
+          type: [integer, "null"]
+        source_format:
+          type: string
+          example: "tbank_csv_v1"
+        parser_version:
+          type: string
+        original_filename:
+          type: string
+        total_rows:
+          type: integer
+          minimum: 0
+        eligible_rows:
+          type: integer
+          minimum: 0
+        duplicate_rows:
+          type: integer
+          minimum: 0
+        pending_rows:
+          type: integer
+          minimum: 0
+        cancelled_rows:
+          type: integer
+          minimum: 0
+        transfer_candidates:
+          type: integer
+          minimum: 0
+        refund_candidates:
+          type: integer
+          minimum: 0
+        ambiguous_rows:
+          type: integer
+          minimum: 0
+        already_promoted_rows:
+          type: integer
+          minimum: 0
+        discrepancy_count:
+          type: integer
+          minimum: 0
+        reconciliation_status:
+          type: string
+          enum: [reconciled, discrepancy, non_reconcilable]
+        opening_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        closing_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        calculated_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        period_start_date:
+          type: [string, "null"]
+          format: date-time
+        period_end_date:
+          type: [string, "null"]
+          format: date-time
+        approved_by_user_id:
+          type: [string, "null"]
+          format: uuid
+        approved_at:
+          type: [string, "null"]
+          format: date-time
+        error_code:
+          type: [string, "null"]
+        error_message:
+          type: [string, "null"]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    StagedRowPreview:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - row_index
+        - transaction_time
+        - amount_minor
+        - currency
+        - account_amount_minor
+        - account_currency
+        - raw_description
+        - booking_status
+        - operation_type
+        - duplicate_status
+        - resolution_action
+        - is_eligible_for_promotion
+        - requires_review
+      properties:
+        id:
+          type: string
+          format: uuid
+        row_index:
+          type: integer
+          minimum: 1
+        transaction_time:
+          type: string
+          format: date-time
+        settled_time:
+          type: [string, "null"]
+          format: date-time
+        amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        account_amount_minor:
+          type: integer
+          format: int64
+        account_currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        raw_description:
+          type: string
+        merchant_name:
+          type: [string, "null"]
+        bank_category:
+          type: [string, "null"]
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        booking_status:
+          type: string
+          enum: [pending, posted, cancelled]
+        operation_type:
+          type: string
+        duplicate_status:
+          type: string
+          enum: [new, confirmed_duplicate, potential_duplicate, settlement_update, cancellation_update]
+        matched_existing_tx_id:
+          type: [string, "null"]
+          format: uuid
+        resolution_action:
+          type: string
+          enum: [pending, commit, skip_duplicate, skip_cancelled, apply_settlement, release_pending]
+        is_eligible_for_promotion:
+          type: boolean
+        requires_review:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        candidate_pending_tx_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+
+    ImportPreviewResponse:
+      type: object
+      additionalProperties: false
+      required: [summary, rows]
+      properties:
+        summary:
+          $ref: '#/components/schemas/ImportSummary'
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/StagedRowPreview'
+
+    ImportHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, page, limit]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImportSummary'
+        total:
+          type: integer
+          minimum: 0
+        page:
+          type: integer
+          minimum: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+
+    UpdateStagedRowRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        category_id:
+          type: [string, "null"]
+          format: uuid
+        operation_type:
+          type: string
+        resolution_action:
+          type: string
+          enum: [pending, commit, skip_duplicate, skip_cancelled, apply_settlement, release_pending]
+        matched_existing_tx_id:
+          type: [string, "null"]
+          format: uuid
+        override_reason:
+          type: string
+          maxLength: 500
+
+    ApproveBatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        notes:
+          type: string
+          maxLength: 500
+
+    ReconciliationOverrideRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+
+    PromotionResult:
+      type: object
+      additionalProperties: false
+      required:
+        - batch_id
+        - transactions_committed
+        - transactions_settled
+        - transactions_cancelled
+        - transactions_skipped
+        - balance_snapshot_updated
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        transactions_committed:
+          type: integer
+          minimum: 0
+        transactions_settled:
+          type: integer
+          minimum: 0
+        transactions_cancelled:
+          type: integer
+          minimum: 0
+        transactions_skipped:
+          type: integer
+          minimum: 0
+        balance_snapshot_updated:
+          type: boolean
+        new_account_balance_minor:
+          type: [integer, "null"]
+          format: int64
+        balance_updated_at:
+          type: [string, "null"]
+          format: date-time

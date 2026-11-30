@@ -62,8 +62,14 @@ func NewPersonalConnector(opts ...Option) (*PersonalConnector, error) {
 	return c, nil
 }
 
+// ProviderCode returns the canonical provider code for T-Bank Personal.
 func (c *PersonalConnector) ProviderCode() string {
-	return ProviderCodeDefault
+	return ProviderCodePersonal
+}
+
+// ProviderAliases preserves backward compatibility with legacy "tbank" connections.
+func (c *PersonalConnector) ProviderAliases() []string {
+	return []string{ProviderCodeDefault}
 }
 
 // resolveSession strictly decrypts and authenticates the encrypted session envelope using AES-256-GCM.

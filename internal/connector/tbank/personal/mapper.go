@@ -23,6 +23,9 @@ var supportedCurrencies = map[string]string{
 	"764": "THB", "THB": "THB",
 	"784": "AED", "AED": "AED",
 	"949": "TRY", "TRY": "TRY",
+	"392": "JPY", "JPY": "JPY",
+	"414": "KWD", "KWD": "KWD",
+	"048": "BHD", "BHD": "BHD",
 }
 
 // ParseMinorUnits parses a decimal json.Number into integer minor units without float arithmetic,

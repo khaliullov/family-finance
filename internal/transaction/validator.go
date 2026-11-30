@@ -166,12 +166,8 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 		report.CredentialHash = *conn.CredentialHash
 	}
 
-	// 3. Resolve Connector
-	providerCode := conn.Provider
-	if providerCode == "tbank_personal" {
-		providerCode = "tbank"
-	}
-	connAdapter, err := v.registry.Get(providerCode)
+	// 3. Resolve Connector through the shared canonical registry (supports aliases such as legacy "tbank")
+	connAdapter, err := v.registry.Get(conn.Provider)
 	if err != nil {
 		report.OverallResult = ValidationResultFailed
 		report.Errors = append(report.Errors, ValidationErrorItem{
@@ -182,7 +178,9 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			Retryable:      false,
 			ReauthRequired: false,
 		})
-		v.finalizeReport(ctx, familyID, connectionID, report, startTime)
+		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+			return report, err
+		}
 		return report, nil
 	}
 
@@ -199,7 +197,9 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			Retryable:      false,
 			ReauthRequired: true,
 		})
-		v.finalizeReport(ctx, familyID, connectionID, report, startTime)
+		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+			return report, err
+		}
 		return report, nil
 	}
 
@@ -229,7 +229,9 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 				ReauthRequired: false,
 			})
 		}
-		v.finalizeReport(ctx, familyID, connectionID, report, startTime)
+		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+			return report, err
+		}
 		return report, nil
 	}
 
@@ -260,7 +262,9 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 				Retryable: true,
 			})
 		}
-		v.finalizeReport(ctx, familyID, connectionID, report, startTime)
+		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+			return report, err
+		}
 		return report, nil
 	}
 
@@ -645,12 +649,14 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 	}
 
 	// 10. Persist Report & Update Connection State
-	v.finalizeReport(ctx, familyID, connectionID, report, startTime)
+	if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+		return report, err
+	}
 	return report, nil
 }
 
 // finalizeReport persists the validation report and commits connection status under tenant isolation.
-func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID uuid.UUID, report *ValidationReport, startTime time.Time) {
+func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID uuid.UUID, report *ValidationReport, startTime time.Time) error {
 	finishedTime := time.Now().UTC()
 	report.FinishedAt = finishedTime
 	report.DurationMs = finishedTime.Sub(startTime).Milliseconds()
@@ -660,7 +666,7 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 
 	reportJSON, err := json.Marshal(report)
 	if err != nil {
-		reportJSON = []byte(`{"error":"failed to serialize validation report"}`)
+		return fmt.Errorf("failed to marshal validation report: %w", err)
 	}
 
 	var newConnStatus string
@@ -678,7 +684,7 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 		errSummary = &msg
 	}
 
-	_ = database.WithFamilyTx(ctx, v.pool, familyID, func(tx pgx.Tx) error {
+	return database.WithFamilyTx(ctx, v.pool, familyID, func(tx pgx.Tx) error {
 		// 1. Insert validation report into bank_validation_reports
 		_, err := tx.Exec(ctx, `
 			INSERT INTO public.bank_validation_reports (
@@ -690,7 +696,7 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 		`, report.ID, familyID, connectionID, report.SessionVersion, report.CredentialHash,
 			string(report.OverallResult), report.StartedAt, report.FinishedAt, report.DurationMs, reportJSON, finishedTime)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to insert validation report: %w", err)
 		}
 
 		// 2. Update bank_connections with validation summary atomically
@@ -714,20 +720,22 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 		`, newConnStatus, finishedTime, string(report.OverallResult), report.ID, errSummary,
 			familyID, connectionID, report.ID, report.SessionVersion)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to persist bank_connections validation summary: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("validation CAS rejected: connection ownership or session changed concurrently")
 		}
 
 		if newConnStatus == ConnectionStateValidationFailed {
 			// Invalidate any active initial import approvals for this connection
-			_, _ = tx.Exec(ctx, `
+			if _, err := tx.Exec(ctx, `
 				UPDATE public.bank_initial_import_approvals
 				SET invalidated_at = NOW(), invalidation_reason = 'validation_failed', updated_at = NOW()
 				WHERE family_id = $1 AND bank_connection_id = $2
 				  AND invalidated_at IS NULL AND consumed_at IS NULL
-			`, familyID, connectionID)
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("validation CAS rejected: connection ownership or session changed concurrently")
+			`, familyID, connectionID); err != nil {
+				return fmt.Errorf("failed to invalidate initial import approvals: %w", err)
+			}
 		}
 		return nil
 	})

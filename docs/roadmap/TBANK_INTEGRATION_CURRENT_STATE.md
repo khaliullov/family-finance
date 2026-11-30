@@ -1,10 +1,11 @@
 # T-Bank Integration — Current Operational State Snapshot
 
-- **As Of:** 2026-11-30
+- **As Of:** 2026-11-30 (Updated post-Stage 7.1 implementation, pending independent audit)
 - **Baselines Verified:**
-  - `github.com/khaliullov/family-finance` (`/Volumes/work/work/go/family-finance`): `master` @ `4ee15a1d87f37182a1acfb4a863c2fe452882d59` (clean tree, PG `16.16`, `schema_migrations` = `29`, `dirty = false`)
+  - `github.com/khaliullov/family-finance` (`/Volumes/work/work/go/family-finance`): `master` (uncommitted Stage 7.1 changes over `64b81dd4406f2ca207437f6cd7a9c9d8656f9899`, PG `16.16`, `schema_migrations` = `30`, `dirty = false`)
   - `github.com/khaliullov/tbank-capture` (`/Volumes/work/work/go/tbank-capture`): `master` @ `3b125d6a43e6365d4fbaa3140e04407af756f100` (clean tree)
 - **Reference Roadmap:** [TBANK_INTEGRATION_ROADMAP.md](file:///Volumes/work/work/go/family-finance/docs/roadmap/TBANK_INTEGRATION_ROADMAP.md)
+- **Stage 7.1 Report:** [STAGE_7_1_IMPLEMENTATION_REPORT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_7_1_IMPLEMENTATION_REPORT.md)
 
 ---
 
@@ -32,18 +33,11 @@
 
 ---
 
-## 3. What Is Blocking the Next Steps
+## 3. What Is Blocking the Next Steps (Remaining Post-Stage 7.1)
 
-1. **Cross-Source Double Counting & Ingestion Divergence (Blocks safe combined CSV + Online Sync — Immediate Stage 7.1 Target):**
-   - `statement.ComputeImportFingerprint` (`internal/statement/dedup.go:934`) and `transaction.ComputeFingerprint` (`internal/transaction/dedup.go:17`) produce different hashes for the same transaction.
-   - `IngestBatch` (`internal/transaction/ingest.go`) does not check `bank_transaction_fingerprint_aliases` or fuzzy matches against CSV-imported rows (`external_id = NULL`), **inserts `cancelled` rows directly into `accounting_entries`**, and ignores `OperationType` (`transfer_out`/`transfer_in`).
-   - CSV Priority 4 (`dedup.go:2505`) filters `raw_description != $5`, letting identical descriptions with no `Сообщение` bypass fuzzy review when `ComputeImportFingerprint` misses an online-synced row.
-2. **Two Critical Runtime Wiring / DB Privilege Bugs in `family-finance`:**
-   - `Service.SyncConnection` (`internal/transaction/service.go:239`) looks up `conn.Provider` (`"tbank_personal"`) while `PersonalConnector.ProviderCode()` (`internal/connector/tbank/connector.go:65`) returns `"tbank"` -> `ErrConnectorNotFound`!
-   - `Validator.finalizeReport` (`internal/transaction/validator.go:681-733`) runs as `family_worker` and updates `last_validated_at`, `last_validation_status`, `last_validation_report_id` on `bank_connections` without `family_worker` `UPDATE` grants (`000011`), silently ignoring the SQL failure (`_ = database.WithFamilyTx(...)`).
-3. **Missing Statement OpenAPI Coverage:**
-   - `PATCH /api/v1/imports/{id}/rows/{row_id}` (`internal/statement/handler.go:40`) is completely absent from `docs/openapi/v1.yaml`; existing `/imports*` entries lack request/response schemas.
-4. **Unverified Live Request & Auth Contracts (Blocks Stage C / Go Client):**
+1. **Resolved in Stage 7.1 (Pending Independent Audit):**
+   - Cross-source CSV <-> Online deduplication, `cancelled` -> `'excluded'` & `OperationType` (`transfer_*`/`card_check`) accounting classification in `IngestBatch`, `PersonalConnector` canonical `"tbank_personal"` + legacy `"tbank"` alias resolution via `connector.Registry`, Migration `000030` `family_worker` validation column grants + `Validator.finalizeReport` error propagation, unique CSV `card_mask` -> `card_id` resolution, uniform `10 MiB` (`MaxStatementUploadBytes`) upload limit, and complete `/imports*` + `PATCH /imports/{id}/rows/{row_id}` OpenAPI schemas are implemented in the working tree.
+2. **Unverified Live Request & Auth Contracts (Blocks Stage 7.2+ / Go Client):**
    - `tbank-capture` has no `page.on('request')` observer -> query param names/values/formats for pagination & date filtering, required client headers (`x-app-version`, `w-csrf-token`, etc.), live `WAITING` holds, `401`/`403`/`429` error shapes, and interactive/MFA login flows remain `UNKNOWN` or `HYPOTHESIS`.
    - `HandleAuthSession` returns `501`, `DBSessionStore` & `tgRouter` are unwired at runtime, `tbank-capture` has zero integration with `family-finance`, `MapAccountItemToDTO` omits `cards[]` and sets `MaskedPAN: item.Card.Name` (`mapper.go:316`), and `DialTLSContext` bypasses `http.Transport.Proxy` (`transport.go:77`).
 
@@ -51,14 +45,7 @@
 
 ## 4. Next Recommended Implementation Stage
 
-**Next Stage: `Stage 7.1 — CSV Fallback Completion & Shared Pipeline Dedup Unification`**
-
-**Why `Stage 7.1` Must Come First:**
-1. It requires **zero live bank capture** or external dependencies and immediately protects existing CSV users from double counting when online sync is enabled later.
-2. It resolves the two dormant runtime defects (`Service.SyncConnection` provider mismatch + Migration `000030` `family_worker` `Validator` column grants + error handling) that would otherwise break Stage 7.3 Playwright sync and Stage 7.4 Go sync immediately upon activation.
-3. It closes OpenAPI drift (`PATCH /imports/{id}/rows/{row_id}` + `/imports` schemas) so the `/api/v1` contract is complete before adding sync-bridge endpoints in Stage 7.3.
-
-*(Immediately after Stage 7.1 passes audit: execute **Stage 7.2 — Passive Protocol Discovery Gate** in `tbank-capture` to capture `OnRequest` query keys/headers, pagination, date filters, pending holds, and error contracts before building Stage 7.3/7.4.)*
+**Next Stage (once Stage 7.1 independent audit passes): `Stage 7.2 — Passive Protocol Discovery Gate via Playwright`** (`tbank-capture`) to capture `OnRequest` query keys/headers, pagination, date filters, pending holds, and error contracts before building Stage 7.3/7.4.
 
 ---
 

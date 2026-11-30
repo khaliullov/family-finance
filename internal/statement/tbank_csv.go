@@ -21,8 +21,8 @@ import (
 const (
 	TBankCSVFormatID      = "tbank_csv_v1"
 	TBankCSVParserVersion = "v1.0.0"
-	MaxTBankCSVInputSize  = 20 * 1024 * 1024 // 20 MiB
-	MaxTBankCSVRecordSize = 64 * 1024        // 64 KiB
+	MaxTBankCSVInputSize  = domain.MaxStatementUploadBytes // 10 MiB
+	MaxTBankCSVRecordSize = 64 * 1024                      // 64 KiB
 	MaxTBankCSVRowCount   = 50000
 )
 

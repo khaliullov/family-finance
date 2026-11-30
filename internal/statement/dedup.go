@@ -2,8 +2,6 @@ package statement
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/khaliullov/family-finance/internal/domain"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -519,7 +518,7 @@ func AllTokensExtract(text string) map[string]struct{} {
 // CanonicalizeDescription normalizes raw transaction description by trimming, lowercasing,
 // and collapsing repeated internal whitespace into single spaces.
 func CanonicalizeDescription(rawDesc string) string {
-	return strings.ToLower(strings.Join(strings.Fields(rawDesc), " "))
+	return domain.CanonicalizeDescription(rawDesc)
 }
 
 // CleanMerchantName normalizes a merchant name string.
@@ -940,26 +939,15 @@ func ComputeImportFingerprint(
 	accountCurrency string,
 	rawDesc string,
 ) string {
-	clearingTime := txTime.UTC()
-	if settledTime != nil && !settledTime.IsZero() {
-		clearingTime = settledTime.UTC()
-	}
-
-	normStatus := strings.ToLower(strings.TrimSpace(bookingStatus))
-	normCur := strings.ToUpper(strings.TrimSpace(accountCurrency))
-	normDesc := CanonicalizeDescription(rawDesc)
-
-	payload := fmt.Sprintf("%s|%s|%s|%d|%s|%s",
-		accountID.String(),
-		normStatus,
-		clearingTime.Format(time.RFC3339Nano),
+	return domain.ComputeCrossSourceFingerprint(
+		accountID,
+		bookingStatus,
+		settledTime,
+		txTime,
 		accountAmountMinor,
-		normCur,
-		normDesc,
+		accountCurrency,
+		rawDesc,
 	)
-
-	hash := sha256.Sum256([]byte(payload))
-	return hex.EncodeToString(hash[:])
 }
 
 // SettlementDecision encodes the explicit fail-closed outcome for pending settlement
@@ -1141,41 +1129,44 @@ func queryFingerprintMatches(
 	ctx context.Context,
 	tx pgx.Tx,
 	familyID, accountID uuid.UUID,
-	fp string,
+	candidateFps []string,
 	incomingStatus string,
 	legacyPendingFp string,
 	incomingAmountMinor int64,
 ) ([]fingerprintMatchRow, error) {
+	if len(candidateFps) == 0 {
+		return nil, nil
+	}
 	var rows pgx.Rows
 	var err error
 
 	if incomingStatus == "pending" {
 		rows, err = tx.Query(ctx, `
 			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.raw_description, bt.transaction_time,
-			       (bt.fingerprint_hash = $3) AS matched_canonical,
+			       (bt.fingerprint_hash = ANY($3)) AS matched_canonical,
 			       EXISTS (
 			           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa_m
 			           WHERE fa_m.family_id = bt.family_id
 			             AND fa_m.account_id = bt.account_id
 			             AND fa_m.bank_transaction_id = bt.id
-			             AND fa_m.fingerprint_hash = $3
+			             AND fa_m.fingerprint_hash = ANY($3)
 			             AND fa_m.alias_type = 'manual_alias'
 			       ) AS matched_manual_alias
 			FROM public.bank_transactions bt
 			WHERE bt.family_id = $1 AND bt.account_id = $2
 			  AND (
-			    bt.fingerprint_hash = $3
+			    bt.fingerprint_hash = ANY($3)
 			    OR EXISTS (
 			        SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
 			        WHERE fa.family_id = bt.family_id
 			          AND fa.account_id = bt.account_id
 			          AND fa.bank_transaction_id = bt.id
-			          AND fa.fingerprint_hash = $3
+			          AND fa.fingerprint_hash = ANY($3)
 			          AND fa.alias_type IN ('initial_pending', 'manual_alias')
 			    )
 			  )
 			ORDER BY bt.transaction_time ASC, bt.fingerprint_sequence ASC, bt.id ASC
-		`, familyID, accountID, fp)
+		`, familyID, accountID, candidateFps)
 	} else {
 		// incomingStatus == "posted"
 		// Match canonical posted fingerprint, lifecycle-valid posted/settled aliases,
@@ -1184,26 +1175,26 @@ func queryFingerprintMatches(
 		// is posted, exact amount matches, AND no settled_posted alias exists on bt.
 		rows, err = tx.Query(ctx, `
 			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.raw_description, bt.transaction_time,
-			       (bt.fingerprint_hash = $3) AS matched_canonical,
+			       (bt.fingerprint_hash = ANY($3)) AS matched_canonical,
 			       EXISTS (
 			           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa_m
 			           WHERE fa_m.family_id = bt.family_id
 			             AND fa_m.account_id = bt.account_id
 			             AND fa_m.bank_transaction_id = bt.id
-			             AND fa_m.fingerprint_hash = $3
+			             AND fa_m.fingerprint_hash = ANY($3)
 			             AND fa_m.alias_type = 'manual_alias'
 			             AND bt.booking_status = 'posted'
 			       ) AS matched_manual_alias
 			FROM public.bank_transactions bt
 			WHERE bt.family_id = $1 AND bt.account_id = $2
 			  AND (
-			    bt.fingerprint_hash = $3
+			    bt.fingerprint_hash = ANY($3)
 			    OR EXISTS (
 			        SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
 			        WHERE fa.family_id = bt.family_id
 			          AND fa.account_id = bt.account_id
 			          AND fa.bank_transaction_id = bt.id
-			          AND fa.fingerprint_hash = $3
+			          AND fa.fingerprint_hash = ANY($3)
 			          AND (
 			              fa.alias_type IN ('initial_posted', 'settled_posted')
 			              OR (fa.alias_type = 'manual_alias' AND bt.booking_status = 'posted')
@@ -1224,7 +1215,7 @@ func queryFingerprintMatches(
 			    )
 			  )
 			ORDER BY bt.transaction_time ASC, bt.fingerprint_sequence ASC, bt.id ASC
-		`, familyID, accountID, fp, legacyPendingFp, incomingAmountMinor)
+		`, familyID, accountID, candidateFps, legacyPendingFp, incomingAmountMinor)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to query fingerprint matches: %w", err)
@@ -2311,8 +2302,28 @@ func MatchStagedRows(
 			)
 		}
 
+		candidateFps := domain.ComputeCrossSourceCandidateFingerprints(
+			accountID,
+			st.BookingStatus,
+			st.SettledTime,
+			st.TransactionTime,
+			st.AccountAmountMinor,
+			st.AccountCurrency,
+			st.RawDescription,
+		)
+		hasExactFP := false
+		for _, cfp := range candidateFps {
+			if cfp == fp {
+				hasExactFP = true
+				break
+			}
+		}
+		if !hasExactFP {
+			candidateFps = append([]string{fp}, candidateFps...)
+		}
+
 		allMatchedTxs, err := queryFingerprintMatches(
-			ctx, tx, familyID, accountID, fp, st.BookingStatus, legacyPendingFp, st.AccountAmountMinor,
+			ctx, tx, familyID, accountID, candidateFps, st.BookingStatus, legacyPendingFp, st.AccountAmountMinor,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query fingerprint multiplicity: %w", err)
@@ -2489,41 +2500,45 @@ func MatchStagedRows(
 			}
 		}
 
-		// 5. Priority 4: Fuzzy Candidate Match (Similar amount and date window +/- 3 days, different description)
+		// 5. Priority 4: Fuzzy & Cross-Source Candidate Match (exact amount & currency within +/- 3 days)
 		clearingTime := st.TransactionTime.UTC()
 		if st.SettledTime != nil && !st.SettledTime.IsZero() {
 			clearingTime = st.SettledTime.UTC()
 		}
 
 		fRows, err := tx.Query(ctx, `
-			SELECT id, external_id FROM public.bank_transactions
+			SELECT id, external_id, raw_description, transaction_time, posted_time
+			FROM public.bank_transactions
 			WHERE family_id = $1
 			  AND account_id = $2
 			  AND booking_status = 'posted'
 			  AND account_amount_minor = $3
-			  AND transaction_time BETWEEN ($4::TIMESTAMPTZ - INTERVAL '3 days') AND ($4::TIMESTAMPTZ + INTERVAL '3 days')
-			  AND raw_description != $5
-			ORDER BY ABS(EXTRACT(EPOCH FROM (transaction_time - $4::TIMESTAMPTZ))) ASC
-		`, familyID, accountID, st.AccountAmountMinor, clearingTime, st.RawDescription)
+			  AND UPPER(account_currency) = UPPER($4)
+			  AND transaction_time BETWEEN ($5::TIMESTAMPTZ - INTERVAL '3 days') AND ($5::TIMESTAMPTZ + INTERVAL '3 days')
+			ORDER BY ABS(EXTRACT(EPOCH FROM (transaction_time - $5::TIMESTAMPTZ))) ASC, id ASC
+		`, familyID, accountID, st.AccountAmountMinor, st.AccountCurrency, clearingTime)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query fuzzy duplicate candidates for row %d: %w", r.RowIndex, err)
 		}
+		type fuzzyCandidate struct {
+			id         uuid.UUID
+			extID      *string
+			rawDesc    string
+			txTime     time.Time
+			postedTime *time.Time
+		}
+		var eligible []fuzzyCandidate
 		for fRows.Next() {
-			var candidateID uuid.UUID
-			var candExtID *string
-			if err := fRows.Scan(&candidateID, &candExtID); err != nil {
+			var cand fuzzyCandidate
+			if err := fRows.Scan(&cand.id, &cand.extID, &cand.rawDesc, &cand.txTime, &cand.postedTime); err != nil {
 				fRows.Close()
 				return nil, fmt.Errorf("failed to scan fuzzy duplicate candidate for row %d: %w", r.RowIndex, err)
 			}
-			if externalIDsConflict(st.SourceExternalID, candExtID) {
+			if externalIDsConflict(st.SourceExternalID, cand.extID) {
 				continue
 			}
-			if !claimedExistingIDs[candidateID] {
-				claimedExistingIDs[candidateID] = true
-				st.DuplicateStatus = DuplicateStatusPotential
-				st.ResolutionAction = ResolutionActionPending // Requires explicit user resolution!
-				st.MatchedExistingTxID = &candidateID
-				break
+			if !claimedExistingIDs[cand.id] {
+				eligible = append(eligible, cand)
 			}
 		}
 		if err := fRows.Err(); err != nil {
@@ -2531,6 +2546,50 @@ func MatchStagedRows(
 			return nil, fmt.Errorf("error iterating fuzzy duplicate candidates for row %d: %w", r.RowIndex, err)
 		}
 		fRows.Close()
+
+		// Pass 1: Cross-source exact timestamp (±2s) + comment-stripped description match
+		for _, cand := range eligible {
+			if !domain.DescriptionsMatchCrossSource(cand.rawDesc, st.RawDescription) {
+				continue
+			}
+			txDiff := cand.txTime.UTC().Sub(st.TransactionTime.UTC())
+			if txDiff < 0 {
+				txDiff = -txDiff
+			}
+			postedMatch := false
+			if cand.postedTime != nil && st.SettledTime != nil && !st.SettledTime.IsZero() {
+				pDiff := cand.postedTime.UTC().Sub(st.SettledTime.UTC())
+				if pDiff < 0 {
+					pDiff = -pDiff
+				}
+				postedMatch = pDiff <= 2*time.Second
+			}
+			if txDiff <= 2*time.Second || postedMatch {
+				candID := cand.id
+				claimedExistingIDs[candID] = true
+				st.DuplicateStatus = DuplicateStatusConfirmed
+				st.ResolutionAction = ResolutionActionSkipDuplicate
+				st.MatchedExistingTxID = &candID
+				break
+			}
+		}
+		// Pass 2: Remaining fuzzy candidates within ±3d (different description, or cross-source external-ID row) require explicit user review.
+		// Identical descriptions with no external_id at distinct timestamps (>2s apart) remain legitimate independent purchases.
+		if st.MatchedExistingTxID == nil {
+			for _, cand := range eligible {
+				isDifferentDesc := domain.CanonicalizeDescription(cand.rawDesc) != domain.CanonicalizeDescription(st.RawDescription)
+				isCrossSourceExternal := cand.extID != nil && st.SourceExternalID == nil
+				if !isDifferentDesc && !isCrossSourceExternal {
+					continue
+				}
+				candID := cand.id
+				claimedExistingIDs[candID] = true
+				st.DuplicateStatus = DuplicateStatusPotential
+				st.ResolutionAction = ResolutionActionPending // Requires explicit user resolution!
+				st.MatchedExistingTxID = &candID
+				break
+			}
+		}
 		if st.MatchedExistingTxID != nil {
 			staged[i] = st
 			continue

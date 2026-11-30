@@ -161,7 +161,7 @@ func NewSyncError(providerCode, errorCode, message string, retryable bool, under
 
 // BankConnector defines the provider-independent integration contract.
 type BankConnector interface {
-	// ProviderCode returns the unique provider identifier (e.g. "tbank", "alfa", "sber", "fixture").
+	// ProviderCode returns the canonical unique provider identifier (e.g. "tbank_personal", "alfa", "sber", "fixture").
 	ProviderCode() string
 
 	// HealthCheck tests connectivity, transport reachability, and credential validity.
@@ -180,33 +180,65 @@ type BankConnector interface {
 	FetchTransactions(ctx context.Context, credentials []byte, params SyncParams) (*SyncResult, error)
 }
 
+// AliasedConnector may be implemented by connectors that accept legacy or alternate
+// provider codes alongside their canonical ProviderCode().
+type AliasedConnector interface {
+	BankConnector
+	ProviderAliases() []string
+}
+
 // Registry manages registered bank connectors thread-safely.
 type Registry struct {
 	mu         sync.RWMutex
 	connectors map[string]BankConnector
+	aliases    map[string]string
 }
 
 // NewRegistry initializes an empty BankConnector registry.
 func NewRegistry() *Registry {
 	return &Registry{
 		connectors: make(map[string]BankConnector),
+		aliases:    make(map[string]string),
 	}
 }
 
-// Register registers a connector under its ProviderCode.
+// Register registers a connector under its canonical ProviderCode and any declared aliases.
 func (r *Registry) Register(c BankConnector) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.connectors[c.ProviderCode()] = c
+	canonical := c.ProviderCode()
+	r.connectors[canonical] = c
+	if aliased, ok := c.(AliasedConnector); ok {
+		for _, alias := range aliased.ProviderAliases() {
+			if alias == "" || alias == canonical {
+				continue
+			}
+			r.aliases[alias] = canonical
+		}
+	}
 }
 
-// Get returns the connector registered for the specified provider code.
+// RegisterAlias maps an alternate provider code to a canonical provider code.
+func (r *Registry) RegisterAlias(alias, canonicalCode string) {
+	if alias == "" || canonicalCode == "" || alias == canonicalCode {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.aliases[alias] = canonicalCode
+}
+
+// Get returns the connector registered for the specified provider code or alias.
 func (r *Registry) Get(providerCode string) (BankConnector, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	c, ok := r.connectors[providerCode]
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrConnectorNotFound, providerCode)
+	if c, ok := r.connectors[providerCode]; ok {
+		return c, nil
 	}
-	return c, nil
+	if canonical, ok := r.aliases[providerCode]; ok {
+		if c, exists := r.connectors[canonical]; exists {
+			return c, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %q", ErrConnectorNotFound, providerCode)
 }

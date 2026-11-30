@@ -457,6 +457,13 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	requiredBankConnectionColumns := []string{"sync_cursor", "sync_version", "active_sync_token", "sync_locked_until", "status", "error_message", "last_synced_at", "updated_at"}
+	var schemaVersion int
+	var schemaDirty bool
+	if verErr := pool.QueryRow(ctx, "SELECT version, dirty FROM public.schema_migrations LIMIT 1").Scan(&schemaVersion, &schemaDirty); verErr == nil && !schemaDirty && schemaVersion >= 30 {
+		requiredBankConnectionColumns = append(requiredBankConnectionColumns,
+			"last_validated_at", "last_validation_status", "last_validation_report_id",
+		)
+	}
 	for _, col := range requiredBankConnectionColumns {
 		var hasColUpdate bool
 		err = pool.QueryRow(ctx, "SELECT has_column_privilege(CURRENT_USER, 'public.bank_connections', $1, 'UPDATE')", col).Scan(&hasColUpdate)

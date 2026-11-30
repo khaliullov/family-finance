@@ -229,3 +229,40 @@ func extractOpenAPIProblemCodeEnum(t *testing.T, spec string) []string {
 	}
 	return codes
 }
+
+func TestOpenAPIV1StatementImportsContract(t *testing.T) {
+	specPath := filepath.Join("..", "..", "docs", "openapi", "v1.yaml")
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", specPath, err)
+	}
+	spec := string(raw)
+
+	requiredImportFragments := []string{
+		"/imports/{id}/rows/{row_id}:",
+		"operationId: updateStagedImportRow",
+		"operationId: listStatementImports",
+		"operationId: uploadStatementImport",
+		"operationId: getStatementImport",
+		"operationId: previewStatementImport",
+		"operationId: approveStatementImport",
+		"operationId: promoteStatementImport",
+		"operationId: cancelStatementImport",
+		"operationId: overrideStatementImport",
+		"ImportSummary:",
+		"StagedRowPreview:",
+		"ImportPreviewResponse:",
+		"ImportHistoryResponse:",
+		"UpdateStagedRowRequest:",
+		"ApproveBatchRequest:",
+		"ReconciliationOverrideRequest:",
+		"PromotionResult:",
+		"format: binary",
+		"10485760",
+	}
+	for _, frag := range requiredImportFragments {
+		if !strings.Contains(spec, frag) {
+			t.Errorf("docs/openapi/v1.yaml missing required statement import contract fragment %q", frag)
+		}
+	}
+}

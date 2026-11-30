@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khaliullov/family-finance/internal/crypto"
 	"github.com/khaliullov/family-finance/internal/database"
+	"github.com/khaliullov/family-finance/internal/domain"
 )
 
 // PromotionResult encapsulates statistics of an atomic batch ledger commit.
@@ -270,7 +271,7 @@ func (s *Service) UploadAndStage(
 	if familyID == uuid.Nil || userID == uuid.Nil || accountID == uuid.Nil {
 		return nil, ErrTenantContextMismatch
 	}
-	if sizeBytes <= 0 || sizeBytes > 10*1024*1024 {
+	if sizeBytes <= 0 || sizeBytes > domain.MaxStatementUploadBytes {
 		return nil, ErrFileTooLarge
 	}
 
@@ -280,12 +281,12 @@ func (s *Service) UploadAndStage(
 		cleanFilename = "statement.csv"
 	}
 
-	// Read bounded content (10 MB limit)
-	rawBytes, err := io.ReadAll(io.LimitReader(r, 10*1024*1024+1))
+	// Read bounded content (10 MiB limit)
+	rawBytes, err := io.ReadAll(io.LimitReader(r, domain.MaxStatementUploadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read statement content: %w", err)
 	}
-	if int64(len(rawBytes)) > 10*1024*1024 {
+	if int64(len(rawBytes)) > domain.MaxStatementUploadBytes {
 		return nil, ErrFileTooLarge
 	}
 	if len(rawBytes) == 0 {
@@ -1361,8 +1362,27 @@ func (s *Service) PromoteBatch(
 					row.RawDescription,
 				)
 			}
+			candidateFps := domain.ComputeCrossSourceCandidateFingerprints(
+				accountID,
+				row.BookingStatus,
+				row.SettledTime,
+				row.TransactionTime,
+				row.AccountAmountMinor,
+				row.AccountCurrency,
+				row.RawDescription,
+			)
+			hasExactFP := false
+			for _, cfp := range candidateFps {
+				if cfp == row.ImportFingerprint {
+					hasExactFP = true
+					break
+				}
+			}
+			if !hasExactFP {
+				candidateFps = append([]string{row.ImportFingerprint}, candidateFps...)
+			}
 			existingMatches, err := queryFingerprintMatches(
-				ctx, tx, familyID, accountID, row.ImportFingerprint, row.BookingStatus, legacyPendingFp, row.AccountAmountMinor,
+				ctx, tx, familyID, accountID, candidateFps, row.BookingStatus, legacyPendingFp, row.AccountAmountMinor,
 			)
 			if err != nil {
 				return fmt.Errorf("failed to snapshot pre-existing fingerprint multiplicity for row %d: %w", row.RowIndex, err)
@@ -1526,21 +1546,27 @@ func (s *Service) PromoteBatch(
 				}
 				txSeq := dbMaxSeq + 1
 
-				// Insert bank_transactions (including immutable card_mask evidence)
+				// Resolve unique card_id on the target account when card_mask unambiguously identifies one card
+				resolvedCardID, err := resolveUniqueCardIDForMask(ctx, tx, familyID, accountID, row.CardMask)
+				if err != nil {
+					return fmt.Errorf("failed to resolve card for row %d: %w", row.RowIndex, err)
+				}
+
+				// Insert bank_transactions (preserving immutable card_mask evidence alongside optional card_id)
 				_, err = tx.Exec(ctx, `
 					INSERT INTO public.bank_transactions (
-						id, family_id, account_id, external_id, fingerprint_hash, fingerprint_sequence,
+						id, family_id, account_id, card_id, external_id, fingerprint_hash, fingerprint_sequence,
 						amount_minor, currency, account_amount_minor, account_currency,
 						booking_status, operation_type, transaction_time, posted_time,
 						merchant_name, raw_description, mcc, bank_category, card_mask
 					) VALUES (
-						$1, $2, $3, $4, $5, $6,
-						$7, $8, $9, $10,
-						$11, $12, $13, $14,
-						$15, $16, $17, $18, $19
+						$1, $2, $3, $4, $5, $6, $7,
+						$8, $9, $10, $11,
+						$12, $13, $14, $15,
+						$16, $17, $18, $19, $20
 					)
 				`,
-					newTxID, familyID, accountID, row.SourceExternalID, row.ImportFingerprint, txSeq,
+					newTxID, familyID, accountID, resolvedCardID, row.SourceExternalID, row.ImportFingerprint, txSeq,
 					row.AmountMinor, row.Currency, row.AccountAmountMinor, row.AccountCurrency,
 					row.BookingStatus, row.OperationType, row.TransactionTime, postedTime,
 					row.MerchantName, row.RawDescription, row.MCC, row.BankCategory, row.CardMask,
@@ -1565,20 +1591,8 @@ func (s *Service) PromoteBatch(
 					return fmt.Errorf("failed to register fingerprint alias for row %d: %w", row.RowIndex, err)
 				}
 
-				// Insert default unsplit accounting_entries
-				var classification string
-				switch {
-				case row.OperationType == "transfer_out" || row.OperationType == "transfer_in":
-					classification = "transfer"
-				case row.OperationType == "card_check":
-					classification = "excluded"
-				case row.AccountAmountMinor < 0:
-					classification = "expense"
-				case row.AccountAmountMinor > 0:
-					classification = "income"
-				default:
-					classification = "excluded"
-				}
+				// Insert default unsplit accounting_entries using shared domain classification rules
+				classification := domain.ClassifyBankEntryAccounting(row.BookingStatus, row.OperationType, row.AccountAmountMinor)
 
 				_, err = tx.Exec(ctx, `
 					INSERT INTO public.accounting_entries (
@@ -1852,4 +1866,54 @@ func (s *Service) ListImportHistory(
 	}
 
 	return &resp, nil
+}
+
+// resolveUniqueCardIDForMask returns the matching card ID when card_mask's normalized
+// last-4 digits match exactly one card belonging to (familyID, accountID).
+// Zero matches, multiple ambiguous matches, or invalid/empty masks fail open with nil
+// so statement import still succeeds and preserves raw card_mask evidence.
+func resolveUniqueCardIDForMask(ctx context.Context, tx pgx.Tx, familyID, accountID uuid.UUID, cardMask *string) (*uuid.UUID, error) {
+	if cardMask == nil {
+		return nil, nil
+	}
+	targetLast4, ok := domain.NormalizeCardLast4(*cardMask)
+	if !ok {
+		return nil, nil
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, masked_pan
+		FROM public.cards
+		WHERE family_id = $1 AND account_id = $2
+	`, familyID, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var matchedID uuid.UUID
+	var matchCount int
+	for rows.Next() {
+		var id uuid.UUID
+		var mask string
+		if err := rows.Scan(&id, &mask); err != nil {
+			return nil, err
+		}
+		candLast4, valid := domain.NormalizeCardLast4(mask)
+		if !valid || candLast4 != targetLast4 {
+			continue
+		}
+		matchedID = id
+		matchCount++
+		if matchCount > 1 {
+			return nil, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if matchCount != 1 {
+		return nil, nil
+	}
+	return &matchedID, nil
 }

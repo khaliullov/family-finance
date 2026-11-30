@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 29 || dirty {
-		t.Fatalf("expected version 29 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 30 || dirty {
+		t.Fatalf("expected version 30 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -236,8 +236,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 29 || dirty {
-		t.Fatalf("expected version 29 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 30 || dirty {
+		t.Fatalf("expected version 30 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -5486,5 +5486,208 @@ func TestMigration000029_Stage43P2Remediation(t *testing.T) {
 	}
 	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
 		t.Fatalf("ValidateWorkerPoolSecurity failed after 28->29 re-upgrade: %v", err)
+	}
+}
+
+func TestMigration000030_Stage71WorkerValidationGrants(t *testing.T) {
+	ctx := context.Background()
+	dbURL := getTestDatabaseURL()
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to resolve migrations dir: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, dbURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	if err := m.Migrate(29); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("Migrate(29) failed: %v", err)
+	}
+
+	adminPool, err := pgxpool.New(ctx, getPGConnString())
+	if err != nil {
+		t.Fatalf("admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getAppConnString())
+	if err != nil {
+		t.Fatalf("app pool failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, getWorkerConnString())
+	if err != nil {
+		t.Fatalf("worker pool failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	if err := m.Migrate(30); err != nil {
+		t.Fatalf("upgrade 29->30 failed: %v", err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
+		t.Fatalf("ValidatePoolSecurity failed on v30: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed on v30: %v", err)
+	}
+
+	// Verify exact column-level UPDATE privileges on public.bank_connections for family_worker
+	for _, col := range []string{"last_validated_at", "last_validation_status", "last_validation_report_id"} {
+		var hasPriv bool
+		if err := adminPool.QueryRow(ctx, `SELECT has_column_privilege('family_worker', 'public.bank_connections', $1, 'UPDATE')`, col).Scan(&hasPriv); err != nil {
+			t.Fatalf("check privilege for %s failed: %v", col, err)
+		}
+		if !hasPriv {
+			t.Fatalf("expected family_worker to have UPDATE on bank_connections(%s)", col)
+		}
+	}
+
+	// Verify prohibited sensitive columns remain unmodifiable by family_worker
+	for _, col := range []string{"encrypted_credentials", "session_version", "credential_hash", "authorized_by_user_id", "family_id", "provider"} {
+		var hasPriv bool
+		if err := adminPool.QueryRow(ctx, `SELECT has_column_privilege('family_worker', 'public.bank_connections', $1, 'UPDATE')`, col).Scan(&hasPriv); err != nil {
+			t.Fatalf("check negative privilege for %s failed: %v", col, err)
+		}
+		if hasPriv {
+			t.Fatalf("SECURITY VIOLATION: family_worker must NOT have UPDATE on bank_connections(%s)", col)
+		}
+	}
+
+	// Verify real UPDATE on validation summary columns + invalidation on bank_initial_import_approvals as family_worker
+	famA, famB := uuid.New(), uuid.New()
+	usrA, connA, reportA, approvalA := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tokenA := uuid.New()
+	defer func() {
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.families WHERE id IN ($1, $2)`, famA, famB)
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.users WHERE id = $1`, usrA)
+	}()
+
+	if _, err := adminPool.Exec(ctx, `INSERT INTO public.users (id, email, password_hash, first_name, last_name) VALUES ($1, $2, 'hash', 'Worker', 'Test')`, usrA, usrA.String()+"@m30.local"); err != nil {
+		t.Fatalf("insert user failed: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `INSERT INTO public.families (id, name, default_currency) VALUES ($1, 'Fam30A', 'RUB'), ($2, 'Fam30B', 'RUB')`, famA, famB); err != nil {
+		t.Fatalf("insert families failed: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'owner')`, famA, usrA); err != nil {
+		t.Fatalf("insert member failed: %v", err)
+	}
+	credHash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO public.bank_connections (
+			id, family_id, authorized_by_user_id, provider, name, status,
+			session_version, credential_hash, active_sync_token, active_operation_type, sync_locked_until
+		) VALUES (
+			$1, $2, $3, 'tbank_personal', 'Conn30', 'validating',
+			1, $4, $5, 'validation', NOW() + interval '5 minutes'
+		)
+	`, connA, famA, usrA, credHash, tokenA); err != nil {
+		t.Fatalf("insert bank_connection failed: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO public.bank_validation_reports (
+			id, family_id, bank_connection_id, session_version, credential_hash,
+			overall_result, started_at, finished_at, duration_ms, report_payload
+		) VALUES (
+			$1, $2, $3, 1, $4, 'failed', NOW(), NOW(), 5, '{}'::jsonb
+		)
+	`, reportA, famA, connA, credHash); err != nil {
+		t.Fatalf("insert validation report failed: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO public.bank_initial_import_approvals (
+			id, family_id, bank_connection_id, approved_by_user_id,
+			validation_report_id, session_version, credential_hash
+		) VALUES (
+			$1, $2, $3, $4, $5, 1, $6
+		)
+	`, approvalA, famA, connA, usrA, reportA, credHash); err != nil {
+		t.Fatalf("insert initial import approval failed: %v", err)
+	}
+
+	// Cross-tenant RLS prevents FamB worker from touching FamA connection or approval
+	var crossRows int64
+	if err := WithFamilyTx(ctx, workerPool, famB, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE public.bank_connections
+			SET status = 'validation_failed', last_validated_at = NOW(), last_validation_status = 'failed', last_validation_report_id = $1
+			WHERE id = $2
+		`, reportA, connA)
+		if err != nil {
+			return err
+		}
+		crossRows = tag.RowsAffected()
+		return nil
+	}); err != nil {
+		t.Fatalf("cross-tenant worker probe failed unexpectedly: %v", err)
+	}
+	if crossRows != 0 {
+		t.Fatalf("SECURITY VIOLATION: FamB worker updated %d FamA bank_connections rows", crossRows)
+	}
+
+	// Same-tenant worker UPDATE succeeds
+	if err := WithFamilyTx(ctx, workerPool, famA, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE public.bank_connections
+			SET status = 'validation_failed',
+			    last_validated_at = NOW(),
+			    last_validation_status = 'failed',
+			    last_validation_report_id = $1,
+			    active_sync_token = NULL,
+			    active_operation_type = NULL,
+			    sync_locked_until = NULL,
+			    updated_at = NOW()
+			WHERE family_id = $2 AND id = $3 AND active_sync_token = $4
+		`, reportA, famA, connA, tokenA)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("expected 1 updated bank_connection, got %d", tag.RowsAffected())
+		}
+		tag2, err := tx.Exec(ctx, `
+			UPDATE public.bank_initial_import_approvals
+			SET invalidated_at = NOW(), invalidation_reason = 'validation_failed', updated_at = NOW()
+			WHERE family_id = $1 AND bank_connection_id = $2 AND id = $3
+		`, famA, connA, approvalA)
+		if err != nil {
+			return err
+		}
+		if tag2.RowsAffected() != 1 {
+			return fmt.Errorf("expected 1 invalidated approval, got %d", tag2.RowsAffected())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("same-tenant worker validation update failed: %v", err)
+	}
+
+	// Unauthorized column UPDATE must still fail as family_worker
+	if err := WithFamilyTx(ctx, workerPool, famA, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE public.bank_connections SET session_version = 99 WHERE family_id = $1 AND id = $2`, famA, connA)
+		return err
+	}); err == nil {
+		t.Fatalf("expected permission error when family_worker updates session_version")
+	}
+
+	// Reversible downgrade 30 -> 29 -> 30
+	if err := m.Migrate(29); err != nil {
+		t.Fatalf("downgrade 30->29 failed: %v", err)
+	}
+	for _, col := range []string{"last_validated_at", "last_validation_status", "last_validation_report_id"} {
+		var hasPriv bool
+		_ = adminPool.QueryRow(ctx, `SELECT has_column_privilege('family_worker', 'public.bank_connections', $1, 'UPDATE')`, col).Scan(&hasPriv)
+		if hasPriv {
+			t.Fatalf("expected family_worker UPDATE on %s revoked after downgrade to v29", col)
+		}
+	}
+	if err := m.Migrate(30); err != nil {
+		t.Fatalf("re-upgrade 29->30 failed: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 29->30 re-upgrade: %v", err)
 	}
 }

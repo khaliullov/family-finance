@@ -7,7 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/khaliullov/family-finance/internal/domain"
 )
+
+// MaxStatementUploadBytes is the uniform 10 MiB cap for uploaded statement files.
+const MaxStatementUploadBytes = domain.MaxStatementUploadBytes
 
 var (
 	ErrBatchNotFound              = errors.New("statement import batch not found")

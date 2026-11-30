@@ -166,6 +166,7 @@ func IngestBatch(
 	}
 
 	batchFingerprintCount := make(map[string]int)
+	claimedExistingIDs := make(map[uuid.UUID]bool)
 
 	for _, dto := range transactions {
 		// 1. Resolve Account instrument
@@ -227,6 +228,11 @@ func IngestBatch(
 			extAuthIDPtr = &trimmed
 		}
 
+		rawDesc := strings.TrimSpace(dto.RawDescription)
+		if rawDesc == "" {
+			rawDesc = "UNSPECIFIED"
+		}
+
 		// 4. Deduplication Priority 1: Match by ExternalID
 		if extIDPtr != nil {
 			var existingBT domain.BankTransaction
@@ -252,6 +258,7 @@ func IngestBatch(
 			)
 
 			if err == nil {
+				claimedExistingIDs[existingBT.ID] = true
 				existingBT.Amount = domain.MustNewMoney(existingAmountMinor, existingCur)
 				existingBT.AccountAmount = domain.MustNewMoney(existingAccountMinor, existingAccCur)
 				existingBT.BookingStatus = domain.BookingStatus(existingStatus)
@@ -367,6 +374,11 @@ func IngestBatch(
 					if err := TransitionPendingToPosted(ctx, tx, familyID, existingBT, settledTime, settledAmount, extIDPtr); err != nil {
 						return nil, fmt.Errorf("failed to settle pending transaction %s: %w", existingBT.ID, err)
 					}
+					fpOnline := ComputeFingerprint(accountID, dto.TransactionTime, accountMinor, accountCurrency, rawDesc)
+					crossFPs := domain.ComputeCrossSourceCandidateFingerprints(accountID, string(domain.StatusPosted), &settledTime, dto.TransactionTime, accountMinor, accountCurrency, rawDesc)
+					if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, existingBT.ID, "settled_posted", append([]string{fpOnline}, crossFPs...)); err != nil {
+						return nil, err
+					}
 					stats.TransactionsUpdated++
 					continue
 				}
@@ -414,6 +426,7 @@ func IngestBatch(
 			)
 
 			if err == nil {
+				claimedExistingIDs[existingBT.ID] = true
 				existingBT.Amount = domain.MustNewMoney(existingAmountMinor, existingCur)
 				existingBT.AccountAmount = domain.MustNewMoney(existingAccountMinor, existingAccCur)
 				existingBT.BookingStatus = domain.BookingStatus(existingStatus)
@@ -426,6 +439,11 @@ func IngestBatch(
 					settledAmount := domain.MustNewMoney(accountMinor, accountCurrency)
 					if err := TransitionPendingToPosted(ctx, tx, familyID, existingBT, settledTime, settledAmount, extIDPtr); err != nil {
 						return nil, fmt.Errorf("failed to settle pending hold by auth id: %w", err)
+					}
+					fpOnline := ComputeFingerprint(accountID, dto.TransactionTime, accountMinor, accountCurrency, rawDesc)
+					crossFPs := domain.ComputeCrossSourceCandidateFingerprints(accountID, string(domain.StatusPosted), &settledTime, dto.TransactionTime, accountMinor, accountCurrency, rawDesc)
+					if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, existingBT.ID, "settled_posted", append([]string{fpOnline}, crossFPs...)); err != nil {
+						return nil, err
 					}
 					stats.TransactionsUpdated++
 					continue
@@ -444,8 +462,21 @@ func IngestBatch(
 			}
 		}
 
-		// 6. Deduplication Priority 3: Synthetic Fingerprint & Sequence Disambiguation
+		// 6. Deduplication Priority 2.5 & Priority 3: Synthetic Fingerprint, Aliases & Cross-Source Matching
 		fpHash := ComputeFingerprint(accountID, dto.TransactionTime, accountMinor, accountCurrency, dto.RawDescription)
+
+		crossHandled, err := resolveCrossSourceMatch(
+			ctx, tx, familyID, connectionID, accountID,
+			dto, bookingStatus, accountMinor, accountCurrency, rawDesc,
+			fpHash, extIDPtr, claimedExistingIDs, batchFingerprintCount, stats,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if crossHandled {
+			continue
+		}
+
 		batchFingerprintCount[fpHash]++
 		batchSeq := batchFingerprintCount[fpHash]
 
@@ -489,11 +520,6 @@ func IngestBatch(
 		if strings.TrimSpace(dto.BankCategory) != "" {
 			trimmed := strings.TrimSpace(dto.BankCategory)
 			bankCat = &trimmed
-		}
-
-		rawDesc := strings.TrimSpace(dto.RawDescription)
-		if rawDesc == "" {
-			rawDesc = "UNSPECIFIED"
 		}
 
 		var insertedTxID uuid.UUID
@@ -555,17 +581,10 @@ func IngestBatch(
 			return nil, fmt.Errorf("failed to insert bank_transaction: %w", err)
 		}
 
-		// 8. Provision default unsplit AccountingEntry
-		// Satisfies trigger trg_bank_tx_split_integrity_deferred
-		var classification string
-		switch {
-		case accountMinor < 0:
-			classification = "expense"
-		case accountMinor > 0:
-			classification = "income"
-		default:
-			classification = "excluded"
-		}
+		// 8. Provision default unsplit AccountingEntry using shared domain classification rules.
+		// Cancelled operations are stored with classification = 'excluded' so they never enter active ledger totals
+		// while preserving raw bank evidence and satisfying trigger trg_bank_tx_split_integrity_deferred.
+		classification := domain.ClassifyBankEntryAccounting(string(bookingStatus), opType, accountMinor)
 
 		entryID := uuid.New()
 		_, err = tx.Exec(ctx, `
@@ -581,7 +600,7 @@ func IngestBatch(
 				FALSE, FALSE
 			)
 		`,
-			entryID, familyID, newTxID, accountID,
+			entryID, familyID, insertedTxID, accountID,
 			accountMinor, accountCurrency, classification,
 			ownerUserID, dto.TransactionTime,
 		)
@@ -589,10 +608,349 @@ func IngestBatch(
 			return nil, fmt.Errorf("failed to insert default accounting entry: %w", err)
 		}
 
+		claimedExistingIDs[insertedTxID] = true
+		if bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusPending {
+			aliasType := "initial_posted"
+			if bookingStatus == domain.StatusPending {
+				aliasType = "initial_pending"
+			}
+			crossFPs := domain.ComputeCrossSourceCandidateFingerprints(
+				accountID, string(bookingStatus), dto.SettledTime, dto.TransactionTime, accountMinor, accountCurrency, rawDesc,
+			)
+			if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, insertedTxID, aliasType, append([]string{fpHash}, crossFPs...)); err != nil {
+				return nil, err
+			}
+		}
+
 		stats.TransactionsIngested++
 	}
 
 	return stats, nil
+}
+
+func absDuration(a, b time.Time) time.Duration {
+	d := a.UTC().Sub(b.UTC())
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func registerTxFingerprintAliases(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID, bankTransactionID uuid.UUID,
+	aliasType string,
+	fingerprints []string,
+) error {
+	if len(fingerprints) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(fingerprints))
+	unique := make([]string, 0, len(fingerprints))
+	for _, fp := range fingerprints {
+		fp = strings.TrimSpace(fp)
+		if fp == "" {
+			continue
+		}
+		if _, ok := seen[fp]; !ok {
+			seen[fp] = struct{}{}
+			unique = append(unique, fp)
+		}
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO public.bank_transaction_fingerprint_aliases (
+			family_id, account_id, bank_transaction_id, fingerprint_hash, alias_type
+		)
+		SELECT $1, $2, $3, fp, $4
+		FROM unnest($5::text[]) AS fp
+		ON CONFLICT (family_id, account_id, fingerprint_hash, bank_transaction_id) DO NOTHING
+	`, familyID, accountID, bankTransactionID, aliasType, unique)
+	if err != nil {
+		return fmt.Errorf("failed to register transaction fingerprint aliases: %w", err)
+	}
+	return nil
+}
+
+func resolveCrossSourceMatch(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	accountID uuid.UUID,
+	dto connector.CanonicalBankTransaction,
+	bookingStatus domain.BookingStatus,
+	accountMinor int64,
+	accountCurrency string,
+	rawDesc string,
+	fpHash string,
+	extIDPtr *string,
+	claimedExistingIDs map[uuid.UUID]bool,
+	batchFingerprintCount map[string]int,
+	stats *SyncStats,
+) (bool, error) {
+	crossFPs := domain.ComputeCrossSourceCandidateFingerprints(
+		accountID, string(bookingStatus), dto.SettledTime, dto.TransactionTime, accountMinor, accountCurrency, rawDesc,
+	)
+	lookupFPs := make([]string, 0, 1+len(crossFPs)*2)
+	lookupFPs = append(lookupFPs, fpHash)
+	lookupFPs = append(lookupFPs, crossFPs...)
+	if bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled {
+		pendingFPs := domain.ComputeCrossSourceCandidateFingerprints(
+			accountID, string(domain.StatusPending), nil, dto.TransactionTime, accountMinor, accountCurrency, rawDesc,
+		)
+		lookupFPs = append(lookupFPs, pendingFPs...)
+	}
+
+	refTime := dto.TransactionTime.UTC()
+	if bookingStatus == domain.StatusPosted && dto.SettledTime != nil && !dto.SettledTime.IsZero() {
+		refTime = dto.SettledTime.UTC()
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT bt.id, bt.family_id, bt.account_id, bt.card_id, bt.raw_payload_id,
+		       bt.external_id, bt.external_auth_id, bt.fingerprint_hash, bt.fingerprint_sequence,
+		       bt.amount_minor, bt.currency, bt.account_amount_minor, bt.account_currency,
+		       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time,
+		       bt.merchant_name, bt.raw_description, bt.mcc, bt.bank_category,
+		       (
+		           bt.fingerprint_hash = ANY($6)
+		           OR EXISTS (
+		               SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
+		               WHERE fa.family_id = bt.family_id
+		                 AND fa.account_id = bt.account_id
+		                 AND fa.bank_transaction_id = bt.id
+		                 AND fa.fingerprint_hash = ANY($6)
+		                 AND fa.alias_type IN ('initial_pending', 'initial_posted', 'settled_posted')
+		           )
+		       ) AS matched_by_hash
+		FROM public.bank_transactions bt
+		WHERE bt.family_id = $1
+		  AND bt.account_id = $2
+		  AND bt.account_amount_minor = $3
+		  AND UPPER(bt.account_currency) = UPPER($4)
+		  AND (
+		      bt.fingerprint_hash = ANY($6)
+		      OR EXISTS (
+		          SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
+		          WHERE fa.family_id = bt.family_id
+		            AND fa.account_id = bt.account_id
+		            AND fa.bank_transaction_id = bt.id
+		            AND fa.fingerprint_hash = ANY($6)
+		            AND fa.alias_type IN ('initial_pending', 'initial_posted', 'settled_posted')
+		      )
+		      OR (
+		          bt.external_id IS NULL
+		          AND bt.transaction_time BETWEEN ($5::TIMESTAMPTZ - INTERVAL '14 days') AND ($5::TIMESTAMPTZ + INTERVAL '48 hours')
+		      )
+		  )
+		ORDER BY bt.transaction_time ASC, bt.created_at ASC, bt.id ASC
+		FOR UPDATE OF bt
+	`, familyID, accountID, accountMinor, accountCurrency, refTime, lookupFPs)
+	if err != nil {
+		return false, fmt.Errorf("failed to query cross-source deduplication candidates: %w", err)
+	}
+	defer rows.Close()
+
+	type candidate struct {
+		bt            domain.BankTransaction
+		matchedByHash bool
+	}
+	var allCandidates []candidate
+	for rows.Next() {
+		var c candidate
+		var amtMinor, accMinor int64
+		var cur, accCur, status string
+		if err := rows.Scan(
+			&c.bt.ID, &c.bt.FamilyID, &c.bt.AccountID, &c.bt.CardID, &c.bt.RawPayloadID,
+			&c.bt.ExternalID, &c.bt.ExternalAuthID, &c.bt.FingerprintHash, &c.bt.FingerprintSequence,
+			&amtMinor, &cur, &accMinor, &accCur,
+			&status, &c.bt.OperationType, &c.bt.TransactionTime, &c.bt.PostedTime,
+			&c.bt.MerchantName, &c.bt.RawDescription, &c.bt.MCC, &c.bt.BankCategory,
+			&c.matchedByHash,
+		); err != nil {
+			return false, fmt.Errorf("failed to scan cross-source candidate: %w", err)
+		}
+		c.bt.Amount = domain.MustNewMoney(amtMinor, cur)
+		c.bt.AccountAmount = domain.MustNewMoney(accMinor, accCur)
+		c.bt.BookingStatus = domain.BookingStatus(status)
+		allCandidates = append(allCandidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("error iterating cross-source candidates: %w", err)
+	}
+	rows.Close()
+
+	var exactMatches []candidate
+	var fuzzyPending []candidate
+	for _, c := range allCandidates {
+		if claimedExistingIDs[c.bt.ID] {
+			continue
+		}
+		if extIDPtr != nil && c.bt.ExternalID != nil && *c.bt.ExternalID != *extIDPtr {
+			continue
+		}
+		if !domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc) {
+			continue
+		}
+
+		txClose := absDuration(c.bt.TransactionTime, dto.TransactionTime) <= 2*time.Second
+		postedClose := c.bt.PostedTime != nil && dto.SettledTime != nil && !dto.SettledTime.IsZero() &&
+			absDuration(*c.bt.PostedTime, *dto.SettledTime) <= 2*time.Second
+
+		if txClose || postedClose || (c.matchedByHash && c.bt.BookingStatus == bookingStatus) {
+			exactMatches = append(exactMatches, c)
+			continue
+		}
+
+		if c.bt.BookingStatus == domain.StatusPending && c.bt.ExternalID == nil &&
+			(bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled) {
+			delta := refTime.Sub(c.bt.TransactionTime.UTC())
+			if delta >= -48*time.Hour && delta <= 14*24*time.Hour {
+				fuzzyPending = append(fuzzyPending, c)
+			}
+		}
+	}
+
+	recordDiscrepancy := func(btID uuid.UUID, field, recorded, incoming string) error {
+		extVal := rawDesc
+		if extIDPtr != nil {
+			extVal = *extIDPtr
+		}
+		hash := ComputeDiscrepancyIdempotencyHash(familyID, btID, field, recorded, incoming)
+		now := time.Now().UTC()
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.reconciliation_discrepancies (
+				family_id, bank_connection_id, bank_transaction_id,
+				external_id, field, recorded_value, incoming_value,
+				idempotency_hash, detected_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (family_id, idempotency_hash) DO NOTHING
+		`, familyID, connectionID, btID, extVal, field, recorded, incoming, hash, now); err != nil {
+			return fmt.Errorf("failed to persist cross-source discrepancy: %w", err)
+		}
+		stats.DiscrepanciesDetected++
+		stats.Discrepancies = append(stats.Discrepancies, ReconciliationDiscrepancy{
+			FamilyID:          familyID,
+			BankConnectionID:  connectionID,
+			BankTransactionID: &btID,
+			ExternalID:        extVal,
+			TransactionID:     btID,
+			Field:             field,
+			RecordedValue:     recorded,
+			IncomingValue:     incoming,
+			IdempotencyHash:   hash,
+			DetectedAt:        now,
+		})
+		return nil
+	}
+
+	if len(exactMatches) > 0 {
+		chosen := exactMatches[0]
+		claimedExistingIDs[chosen.bt.ID] = true
+
+		if chosen.bt.IsTerminal() && chosen.bt.BookingStatus != bookingStatus {
+			stats.TransactionsSkipped++
+			if chosen.bt.FingerprintHash == fpHash {
+				batchFingerprintCount[fpHash]++
+			}
+			if err := recordDiscrepancy(
+				chosen.bt.ID,
+				"booking_status",
+				SanitizeDiscrepancyValue(string(chosen.bt.BookingStatus)),
+				SanitizeDiscrepancyValue(string(bookingStatus)),
+			); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+
+		if chosen.bt.BookingStatus == domain.StatusPending && bookingStatus == domain.StatusPosted {
+			settledTime := dto.TransactionTime
+			if dto.SettledTime != nil && !dto.SettledTime.IsZero() {
+				settledTime = *dto.SettledTime
+			}
+			settledAmount := domain.MustNewMoney(accountMinor, accountCurrency)
+			if err := TransitionPendingToPosted(ctx, tx, familyID, chosen.bt, settledTime, settledAmount, extIDPtr); err != nil {
+				return false, fmt.Errorf("failed to settle cross-source pending transaction %s: %w", chosen.bt.ID, err)
+			}
+			if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, chosen.bt.ID, "settled_posted", append([]string{fpHash}, crossFPs...)); err != nil {
+				return false, err
+			}
+			stats.TransactionsUpdated++
+			return true, nil
+		}
+
+		if chosen.bt.BookingStatus == domain.StatusPending && bookingStatus == domain.StatusCancelled {
+			if err := TransitionPendingToCancelled(ctx, tx, familyID, chosen.bt); err != nil {
+				return false, fmt.Errorf("failed to cancel cross-source pending transaction %s: %w", chosen.bt.ID, err)
+			}
+			stats.TransactionsUpdated++
+			return true, nil
+		}
+
+		// Same booking state across CSV and Online -> deduplicate cleanly and register online aliases
+		if bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusPending {
+			aliasType := "initial_posted"
+			if bookingStatus == domain.StatusPending {
+				aliasType = "initial_pending"
+			}
+			if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, chosen.bt.ID, aliasType, append([]string{fpHash}, crossFPs...)); err != nil {
+				return false, err
+			}
+		}
+		if chosen.bt.FingerprintHash == fpHash {
+			batchFingerprintCount[fpHash]++
+		}
+		stats.TransactionsSkipped++
+		return true, nil
+	}
+
+	if len(fuzzyPending) == 1 {
+		chosen := fuzzyPending[0]
+		claimedExistingIDs[chosen.bt.ID] = true
+
+		if bookingStatus == domain.StatusPosted {
+			settledTime := dto.TransactionTime
+			if dto.SettledTime != nil && !dto.SettledTime.IsZero() {
+				settledTime = *dto.SettledTime
+			}
+			settledAmount := domain.MustNewMoney(accountMinor, accountCurrency)
+			if err := TransitionPendingToPosted(ctx, tx, familyID, chosen.bt, settledTime, settledAmount, extIDPtr); err != nil {
+				return false, fmt.Errorf("failed to settle fuzzy cross-source pending transaction %s: %w", chosen.bt.ID, err)
+			}
+			if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, chosen.bt.ID, "settled_posted", append([]string{fpHash}, crossFPs...)); err != nil {
+				return false, err
+			}
+			stats.TransactionsUpdated++
+			return true, nil
+		}
+
+		if bookingStatus == domain.StatusCancelled {
+			if err := TransitionPendingToCancelled(ctx, tx, familyID, chosen.bt); err != nil {
+				return false, fmt.Errorf("failed to cancel fuzzy cross-source pending transaction %s: %w", chosen.bt.ID, err)
+			}
+			stats.TransactionsUpdated++
+			return true, nil
+		}
+	} else if len(fuzzyPending) > 1 {
+		// Fail closed on ambiguous CSV holds rather than silently merging or double-counting
+		if err := recordDiscrepancy(
+			fuzzyPending[0].bt.ID,
+			"cross_source_identity",
+			SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", len(fuzzyPending))),
+			SanitizeDiscrepancyValue(rawDesc),
+		); err != nil {
+			return false, err
+		}
+		stats.TransactionsSkipped++
+		return true, nil
+	}
+
+	return false, nil
 }
 
 // ComputeDiscrepancyIdempotencyHash computes an unambiguous, collision-free SHA-256 hash

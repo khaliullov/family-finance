@@ -209,7 +209,7 @@ Existing repo history occupies Stages `0A`, `0B` (`0B.1`–`0B.4`), `1`, `2`, `3
 
 ---
 
-### Stage 7.1 — CSV Fallback Completion & Shared Pipeline Dedup Unification
+### Stage 7.1 — CSV Fallback Completion & Shared Pipeline Dedup Unification *(Implemented in Working Tree; Pending Independent Audit — see [STAGE_7_1_IMPLEMENTATION_REPORT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_7_1_IMPLEMENTATION_REPORT.md))*
 1. **Objective:** Make CSV import a rock-solid user-facing fallback and eliminate cross-source double counting, cancelled-entry leakage, and OpenAPI drift before any online T-Bank sync runs.
 2. **Scope:** Harden `internal/statement` (`tbank_csv_v1` edge cases, optional `card_mask -> card_id` unique lookup, OpenAPI `/imports` schemas + `PATCH /imports/{id}/rows/{row_id}`), unify shared normalization/classification rules (`internal/domain` or `internal/transaction`/`internal/statement` shared normalizer), unify cross-source dedup (`IngestBatch` + `statement/dedup.go` + `bank_transaction_fingerprint_aliases` + `cancelled` guard + `OperationType` -> `'transfer'` classification), and fix `Service.SyncConnection` `"tbank_personal"` provider lookup + Migration `000030` (`family_worker` `UPDATE` grants for `bank_connections` validation columns + `finalizeReport` error check).
 3. **Existing Dependencies:** Migrations `000001`–`000029`; protected financial/ledger triggers (`trg_split_sum_entries_deferred`, `trg_bank_tx_*`, `bank_transaction_split_baselines`). *(Preserve protected files/hashes where constrained; extract shared normalization only into non-conflicting helpers or coordinate authorized edits cleanly.)*

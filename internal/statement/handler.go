@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/khaliullov/family-finance/internal/api/httpx"
 	"github.com/khaliullov/family-finance/internal/auth"
+	"github.com/khaliullov/family-finance/internal/domain"
 )
 
 // Handler exposes HTTP REST endpoints for the statement ingestion workflow.
@@ -168,9 +169,9 @@ func (h *Handler) HandleUploadStatement(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Max 10 MiB upload limit enforced at parser and reader
-	const maxUploadSize = 10 * 1024 * 1024
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+1024)
+	// Max 10 MiB upload limit enforced uniformly across HTTP transport, parser, service, and DB
+	const maxUploadSize = int64(domain.MaxStatementUploadBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize+64*1024)
 
 	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
 		var maxErr *http.MaxBytesError
