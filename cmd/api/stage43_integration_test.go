@@ -2115,3 +2115,441 @@ func TestStage43_P2Remediation_ADV001_To_ADV005_PG16(t *testing.T) {
 		}
 	})
 }
+
+func TestStage44_P3Remediation_ADV006_ADV007_PG16(t *testing.T) {
+	ensureStage41Migrated(t)
+	ctx := context.Background()
+
+	pool, err := database.NewPool(ctx, stage41AppConnStr())
+	if err != nil {
+		t.Fatalf("database.NewPool (family_app) failed: %v", err)
+	}
+	defer pool.Close()
+
+	adminPool, err := pgxpool.New(ctx, "postgres://postgres:postgres@localhost:5432/family_finance_migration_test?sslmode=disable")
+	if err != nil {
+		t.Fatalf("connect admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	authCfg := auth.DefaultConfig()
+	authCfg.JWTSecret = "stage44-p3-remediation-secret-key-at-least-32b!"
+	authCfg.RateLimits.RegisterPerIPLimit = 100
+
+	router, err := setupRouter(pool, &authCfg)
+	if err != nil {
+		t.Fatalf("setupRouter failed: %v", err)
+	}
+
+	ownerA := registerUserViaHTTP(t, router, "p3-ownerA")
+	partnerA := registerUserViaHTTP(t, router, "p3-partnerA")
+	ownerB := registerUserViaHTTP(t, router, "p3-ownerB")
+
+	if err := database.WithFamilyUserTx(ctx, pool, ownerA.Family.ID, ownerA.User.ID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO public.family_members (family_id, user_id, role) VALUES ($1, $2, 'partner')`, ownerA.Family.ID, partnerA.User.ID)
+		return err
+	}); err != nil {
+		t.Fatalf("add partnerA failed: %v", err)
+	}
+
+	famAHdr := ownerA.Family.ID.String()
+	t.Cleanup(func() {
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.families WHERE id IN ($1, $2)`, ownerA.Family.ID, ownerB.Family.ID)
+		_, _ = adminPool.Exec(ctx, `DELETE FROM public.users WHERE id IN ($1, $2, $3)`, ownerA.User.ID, partnerA.User.ID, ownerB.User.ID)
+	})
+
+	var (
+		accOwnerRUB, accPartnerRUB           uuid.UUID
+		ownerBankEntryID, partnerBankEntryID uuid.UUID
+		ruleID, customCatID                  uuid.UUID
+	)
+	err = database.WithFamilyUserTx(ctx, pool, ownerA.Family.ID, ownerA.User.ID, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.accounts (family_id, owner_user_id, name, type, currency, current_balance_minor, balance_source, balance_updated_at)
+			VALUES ($1, $2, 'P3 Owner RUB', 'checking', 'RUB', 500000, 'bank_api', NOW()) RETURNING id
+		`, ownerA.Family.ID, ownerA.User.ID).Scan(&accOwnerRUB); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.accounts (family_id, owner_user_id, name, type, currency, current_balance_minor, balance_source, balance_updated_at)
+			VALUES ($1, $2, 'P3 Partner RUB', 'checking', 'RUB', 200000, 'bank_api', NOW()) RETURNING id
+		`, ownerA.Family.ID, partnerA.User.ID).Scan(&accPartnerRUB); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.categories (family_id, name, type, is_system)
+			VALUES ($1, 'P3 Rule Cat', 'expense', FALSE) RETURNING id
+		`, ownerA.Family.ID).Scan(&customCatID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO public.categorization_rules (family_id, created_by_user_id, category_id, priority, rule_type, match_value)
+			VALUES ($1, $2, $3, 50, 'merchant_name_contains', 'p3merchant') RETURNING id
+		`, ownerA.Family.ID, ownerA.User.ID, customCatID).Scan(&ruleID); err != nil {
+			return err
+		}
+		seedBankEntry := func(accID uuid.UUID, fp string, payer *uuid.UUID) (uuid.UUID, error) {
+			var btID, eID uuid.UUID
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO public.bank_transactions (
+					family_id, account_id, fingerprint_hash, fingerprint_sequence,
+					amount_minor, currency, account_amount_minor, account_currency,
+					booking_status, operation_type, transaction_time, posted_time, raw_description
+				) VALUES ($1, $2, $3, 1, -25000, 'RUB', -25000, 'RUB', 'posted', 'purchase', NOW(), NOW(), 'P3 Bank Entry')
+				RETURNING id
+			`, ownerA.Family.ID, accID, fp).Scan(&btID); err != nil {
+				return uuid.Nil, err
+			}
+			if err := tx.QueryRow(ctx, `
+				INSERT INTO public.accounting_entries (
+					family_id, bank_transaction_id, account_id, amount_minor, currency, classification, payer_user_id, entry_time
+				) VALUES ($1, $2, $3, -25000, 'RUB', 'expense', $4, NOW()) RETURNING id
+			`, ownerA.Family.ID, btID, accID, payer).Scan(&eID); err != nil {
+				return uuid.Nil, err
+			}
+			return eID, nil
+		}
+		var e error
+		ownerBankEntryID, e = seedBankEntry(accOwnerRUB, "p3_fp_owner_bank", &ownerA.User.ID)
+		if e != nil {
+			return e
+		}
+		partnerBankEntryID, e = seedBankEntry(accPartnerRUB, "p3_fp_partner_bank", &partnerA.User.ID)
+		return e
+	})
+	if err != nil {
+		t.Fatalf("seed Stage 4.4 P3 fixtures failed: %v", err)
+	}
+
+	// =========================================================================
+	// ADV-006: Active Child Rename Under Archived Parent + Explicit JSON Nulls
+	// =========================================================================
+	t.Run("ADV006_category_nullable_fields_and_child_rename_under_archived_parent", func(t *testing.T) {
+		rrParent := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv6-parent"},
+			`{"name":"P3 Parent","type":"expense","icon":"folder","color":"#112233"}`)
+		if rrParent.Code != http.StatusCreated {
+			t.Fatalf("create parent expected 201, got %d (%s)", rrParent.Code, rrParent.Body.String())
+		}
+		var parentDTO api.CategoryDTO
+		_ = json.Unmarshal(rrParent.Body.Bytes(), &parentDTO)
+
+		rrOtherArch := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv6-other-arch"},
+			`{"name":"P3 Other Archived","type":"expense"}`)
+		if rrOtherArch.Code != http.StatusCreated {
+			t.Fatalf("create other archived expected 201, got %d", rrOtherArch.Code)
+		}
+		var otherArchDTO api.CategoryDTO
+		_ = json.Unmarshal(rrOtherArch.Body.Bytes(), &otherArchDTO)
+
+		rrChild := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv6-child"},
+			fmt.Sprintf(`{"parent_id":"%s","name":"P3 Child","type":"expense","icon":"apple","color":"#2E7D32"}`, parentDTO.ID))
+		if rrChild.Code != http.StatusCreated {
+			t.Fatalf("create child expected 201, got %d (%s)", rrChild.Code, rrChild.Body.String())
+		}
+		var childDTO api.CategoryDTO
+		_ = json.Unmarshal(rrChild.Body.Bytes(), &childDTO)
+
+		// Archive both parents
+		for _, pid := range []uuid.UUID{parentDTO.ID, otherArchDTO.ID} {
+			rrArch := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories/"+pid.String()+"/archive", ownerA.AccessToken, famAHdr, nil, "")
+			if rrArch.Code != http.StatusOK {
+				t.Fatalf("archive parent %s expected 200, got %d", pid, rrArch.Code)
+			}
+		}
+
+		// Archived category itself remains immutable (409 CATEGORY_ARCHIVED)
+		rrMutArch := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+parentDTO.ID.String(), ownerA.AccessToken, famAHdr, nil, `{"name":"HackArchived"}`)
+		if rrMutArch.Code != http.StatusConflict {
+			t.Fatalf("updating archived parent expected 409, got %d", rrMutArch.Code)
+		}
+
+		// Active child under archived parent CAN be renamed while omitting parent_id (preserving icon & color)
+		rrRename := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil, `{"name":"P3 Child Renamed"}`)
+		if rrRename.Code != http.StatusOK {
+			t.Fatalf("renaming active child under archived parent expected 200, got %d (%s)", rrRename.Code, rrRename.Body.String())
+		}
+		var renamed api.CategoryDTO
+		_ = json.Unmarshal(rrRename.Body.Bytes(), &renamed)
+		if renamed.Name != "P3 Child Renamed" || renamed.ParentID == nil || *renamed.ParentID != parentDTO.ID ||
+			renamed.Icon == nil || *renamed.Icon != "apple" || renamed.Color == nil || *renamed.Color != "#2E7D32" {
+			t.Fatalf("unexpected child state after rename: %+v", renamed)
+		}
+
+		// Passing the SAME archived parent_id explicitly succeeds; assigning a DIFFERENT archived parent MUST still fail (409 CATEGORY_ARCHIVED)
+		rrSameParent := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			fmt.Sprintf(`{"parent_id":"%s","name":"P3 Child SameParent"}`, parentDTO.ID))
+		if rrSameParent.Code != http.StatusOK {
+			t.Fatalf("patching child with unchanged archived parent expected 200, got %d (%s)", rrSameParent.Code, rrSameParent.Body.String())
+		}
+		rrNewArchParent := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			fmt.Sprintf(`{"parent_id":"%s"}`, otherArchDTO.ID))
+		if rrNewArchParent.Code != http.StatusConflict {
+			t.Fatalf("assigning DIFFERENT archived parent expected 409 CATEGORY_ARCHIVED, got %d (%s)", rrNewArchParent.Code, rrNewArchParent.Body.String())
+		}
+		var archProb api.Problem
+		_ = json.Unmarshal(rrNewArchParent.Body.Bytes(), &archProb)
+		if archProb.Code != api.CodeCategoryArchived {
+			t.Fatalf("expected code %s, got %q", api.CodeCategoryArchived, archProb.Code)
+		}
+
+		// Explicit JSON nulls clear icon, color, and parent_id
+		rrClearNulls := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"icon":null,"color":null,"parent_id":null}`)
+		if rrClearNulls.Code != http.StatusOK {
+			t.Fatalf("clearing nullable category fields with null expected 200, got %d (%s)", rrClearNulls.Code, rrClearNulls.Body.String())
+		}
+		var cleared api.CategoryDTO
+		_ = json.Unmarshal(rrClearNulls.Body.Bytes(), &cleared)
+		if cleared.Icon != nil || cleared.Color != nil || cleared.ParentID != nil || cleared.Name != "P3 Child SameParent" {
+			t.Fatalf("expected icon, color, and parent_id cleared to nil, got %+v", cleared)
+		}
+
+		// Re-assign icon/color & re-parent child cleanly, then verify omitting preserves while empty string clears icon
+		rrSetMeta := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"icon":"star","color":"#123456"}`)
+		if rrSetMeta.Code != http.StatusOK {
+			t.Fatalf("set icon/color expected 200, got %d (%s)", rrSetMeta.Code, rrSetMeta.Body.String())
+		}
+		rrOmitKeep := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"name":"P3 Child KeepMeta"}`)
+		if rrOmitKeep.Code != http.StatusOK {
+			t.Fatalf("omitted PATCH expected 200, got %d", rrOmitKeep.Code)
+		}
+		var keptDTO api.CategoryDTO
+		_ = json.Unmarshal(rrOmitKeep.Body.Bytes(), &keptDTO)
+		if keptDTO.Icon == nil || *keptDTO.Icon != "star" || keptDTO.Color == nil || *keptDTO.Color != "#123456" {
+			t.Fatalf("expected omitted PATCH fields to preserve icon/color, got %+v", keptDTO)
+		}
+		rrBlankIcon := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"icon":"   "}`)
+		if rrBlankIcon.Code != http.StatusOK {
+			t.Fatalf("whitespace icon PATCH expected 200, got %d", rrBlankIcon.Code)
+		}
+		var blankIconDTO api.CategoryDTO
+		_ = json.Unmarshal(rrBlankIcon.Body.Bytes(), &blankIconDTO)
+		if blankIconDTO.Icon != nil || blankIconDTO.Color == nil || *blankIconDTO.Color != "#123456" {
+			t.Fatalf("expected whitespace icon cleared while keeping color, got %+v", blankIconDTO)
+		}
+
+		// Creating a NEW child under archived parent MUST still return 409 CATEGORY_ARCHIVED
+		rrNewChildUnderArch := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/categories", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv6-new-child-under-arch"},
+			fmt.Sprintf(`{"parent_id":"%s","name":"Forbidden Child","type":"expense"}`, parentDTO.ID))
+		if rrNewChildUnderArch.Code != http.StatusConflict {
+			t.Fatalf("POST child under archived parent expected 409 CATEGORY_ARCHIVED, got %d", rrNewChildUnderArch.Code)
+		}
+
+		// GET /api/v1/categories default omits archived parent and includes renamed child; ?include_archived=true shows both; cross-family PATCH returns 404
+		rrListActive := doAuthJSONWithHeaders(router, http.MethodGet, "/api/v1/categories", ownerA.AccessToken, famAHdr, nil, "")
+		if rrListActive.Code != http.StatusOK || strings.Contains(rrListActive.Body.String(), parentDTO.ID.String()) || !strings.Contains(rrListActive.Body.String(), "P3 Child KeepMeta") {
+			t.Fatalf("active GET /categories mismatch: code=%d body=%s", rrListActive.Code, rrListActive.Body.String())
+		}
+		rrCrossCatPatch := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/categories/"+childDTO.ID.String(), ownerB.AccessToken, "", nil, `{"name":"CrossHack"}`)
+		if rrCrossCatPatch.Code != http.StatusNotFound {
+			t.Fatalf("cross-family PATCH /categories expected 404, got %d", rrCrossCatPatch.Code)
+		}
+
+		// Also verify nullable PATCH fields on manual transactions (category_id: null, payer_user_id: null, user_comment: null)
+		rrManCreate := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv6-man-create"},
+			fmt.Sprintf(`{"account_id":"%s","amount_minor":-15000,"currency":"RUB","classification":"expense","category_id":"%s","payer_user_id":"%s","entry_time":"2026-06-10T10:00:00Z","user_comment":"initial note"}`,
+				accOwnerRUB, customCatID, partnerA.User.ID))
+		if rrManCreate.Code != http.StatusCreated {
+			t.Fatalf("create manual tx expected 201, got %d (%s)", rrManCreate.Code, rrManCreate.Body.String())
+		}
+		var manDTO api.EntryMutationDTO
+		_ = json.Unmarshal(rrManCreate.Body.Bytes(), &manDTO)
+
+		rrManClearNulls := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+manDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"category_id":null,"payer_user_id":null,"user_comment":null}`)
+		if rrManClearNulls.Code != http.StatusOK {
+			t.Fatalf("patch manual tx with nulls expected 200, got %d (%s)", rrManClearNulls.Code, rrManClearNulls.Body.String())
+		}
+		var manCleared api.EntryMutationDTO
+		_ = json.Unmarshal(rrManClearNulls.Body.Bytes(), &manCleared)
+		if manCleared.CategoryID != nil || manCleared.CategorySource != "none" || manCleared.PayerUserID != nil || manCleared.UserComment != nil {
+			t.Fatalf("expected manual tx category_id, payer_user_id, and user_comment cleared to nil, got %+v", manCleared)
+		}
+	})
+
+	// =========================================================================
+	// ADV-007: Authorization Error Precedence (403 Before 409) & Rule Preservation
+	// =========================================================================
+	t.Run("ADV007_manual_endpoint_authz_before_bank_immutability_and_rule_id_preserved", func(t *testing.T) {
+		var entriesBefore, auditsBefore int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, ownerA.Family.ID).Scan(&entriesBefore)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, ownerA.Family.ID).Scan(&auditsBefore)
+
+		// Partner targeting owner's bank-backed entry MUST receive 403 FORBIDDEN (NOT 409 BANK_TRANSACTION_IMMUTABLE)
+		rrPartnerPatch := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+ownerBankEntryID.String(), partnerA.AccessToken, famAHdr, nil,
+			`{"user_comment":"unauthorized probe"}`)
+		if rrPartnerPatch.Code != http.StatusForbidden {
+			t.Fatalf("partner PATCH owner bank entry expected 403 FORBIDDEN before 409, got %d (%s)", rrPartnerPatch.Code, rrPartnerPatch.Body.String())
+		}
+		var patchProb api.Problem
+		_ = json.Unmarshal(rrPartnerPatch.Body.Bytes(), &patchProb)
+		if patchProb.Code != api.CodeForbidden || strings.Contains(rrPartnerPatch.Body.String(), "BANK_TRANSACTION_IMMUTABLE") || strings.Contains(strings.ToLower(rrPartnerPatch.Body.String()), "bank") {
+			t.Fatalf("partner PATCH leaked bank-backed status: %s", rrPartnerPatch.Body.String())
+		}
+
+		rrPartnerDelete := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/manual-transactions/"+ownerBankEntryID.String(), partnerA.AccessToken, famAHdr, nil, "")
+		if rrPartnerDelete.Code != http.StatusForbidden {
+			t.Fatalf("partner DELETE owner bank entry expected 403 FORBIDDEN before 409, got %d (%s)", rrPartnerDelete.Code, rrPartnerDelete.Body.String())
+		}
+		var delProb api.Problem
+		_ = json.Unmarshal(rrPartnerDelete.Body.Bytes(), &delProb)
+		if delProb.Code != api.CodeForbidden || strings.Contains(rrPartnerDelete.Body.String(), "BANK_TRANSACTION_IMMUTABLE") || strings.Contains(strings.ToLower(rrPartnerDelete.Body.String()), "bank") {
+			t.Fatalf("partner DELETE leaked bank-backed status: %s", rrPartnerDelete.Body.String())
+		}
+
+		// Cross-family user remains non-disclosing 404
+		rrCrossPatch := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+ownerBankEntryID.String(), ownerB.AccessToken, "", nil, `{"user_comment":"cross"}`)
+		if rrCrossPatch.Code != http.StatusNotFound {
+			t.Fatalf("cross-family PATCH expected 404, got %d (%s)", rrCrossPatch.Code, rrCrossPatch.Body.String())
+		}
+		rrCrossDelete := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/manual-transactions/"+ownerBankEntryID.String(), ownerB.AccessToken, "", nil, "")
+		if rrCrossDelete.Code != http.StatusNotFound {
+			t.Fatalf("cross-family DELETE expected 404, got %d (%s)", rrCrossDelete.Code, rrCrossDelete.Body.String())
+		}
+
+		// Verify ZERO financial or audit mutations from unauthorized/cross-family probes
+		var entriesAfter, auditsAfter int
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, ownerA.Family.ID).Scan(&entriesAfter)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, ownerA.Family.ID).Scan(&auditsAfter)
+		if entriesAfter != entriesBefore || auditsAfter != auditsBefore {
+			t.Fatalf("unauthorized probes modified DB/audit: entries %d->%d audits %d->%d", entriesBefore, entriesAfter, auditsBefore, auditsAfter)
+		}
+
+		// Owner targeting own bank entry AND partner targeting own bank entry STILL get 409 BANK_TRANSACTION_IMMUTABLE
+		for _, tc := range []struct {
+			name, tok, method, body string
+			id                      uuid.UUID
+		}{
+			{"owner_patch_bank", ownerA.AccessToken, http.MethodPatch, `{"user_comment":"imm"}`, ownerBankEntryID},
+			{"owner_delete_bank", ownerA.AccessToken, http.MethodDelete, "", ownerBankEntryID},
+			{"partner_patch_own_bank", partnerA.AccessToken, http.MethodPatch, `{"user_comment":"imm"}`, partnerBankEntryID},
+			{"partner_delete_own_bank", partnerA.AccessToken, http.MethodDelete, "", partnerBankEntryID},
+		} {
+			rr := doAuthJSONWithHeaders(router, tc.method, "/api/v1/manual-transactions/"+tc.id.String(), tc.tok, famAHdr, nil, tc.body)
+			if rr.Code != http.StatusConflict {
+				t.Fatalf("%s expected 409 BANK_TRANSACTION_IMMUTABLE, got %d (%s)", tc.name, rr.Code, rr.Body.String())
+			}
+			var p api.Problem
+			_ = json.Unmarshal(rr.Body.Bytes(), &p)
+			if p.Code != api.CodeBankTxImmutable {
+				t.Fatalf("%s expected %s, got %q", tc.name, api.CodeBankTxImmutable, p.Code)
+			}
+		}
+
+		// Rule-categorized manual entry preserves categorized_by_rule_id when category_id is untouched,
+		// and clears it cleanly when category_id IS updated.
+		rrManRule := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", ownerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv7-man-rule"},
+			fmt.Sprintf(`{"account_id":"%s","amount_minor":-9000,"currency":"RUB","classification":"expense","entry_time":"2026-06-11T10:00:00Z","user_comment":"pre-rule"}`, accOwnerRUB))
+		if rrManRule.Code != http.StatusCreated {
+			t.Fatalf("create manual tx for rule check expected 201, got %d (%s)", rrManRule.Code, rrManRule.Body.String())
+		}
+		var manRuleDTO api.EntryMutationDTO
+		_ = json.Unmarshal(rrManRule.Body.Bytes(), &manRuleDTO)
+
+		if _, err := adminPool.Exec(ctx, `
+			UPDATE public.accounting_entries
+			SET category_id = $1,
+			    category_source = 'rule',
+			    categorized_by_rule_id = $2,
+			    categorization_reason = 'matched p3merchant rule',
+			    categorized_at = NOW()
+			WHERE id = $3
+		`, customCatID, ruleID, manRuleDTO.ID); err != nil {
+			t.Fatalf("assign rule metadata on manual entry failed: %v", err)
+		}
+
+		rrPreserveRule := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+manRuleDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			`{"user_comment":"updated note only"}`)
+		if rrPreserveRule.Code != http.StatusOK {
+			t.Fatalf("patch comment on rule-categorized manual tx expected 200, got %d (%s)", rrPreserveRule.Code, rrPreserveRule.Body.String())
+		}
+		var preservedDTO api.EntryMutationDTO
+		_ = json.Unmarshal(rrPreserveRule.Body.Bytes(), &preservedDTO)
+		if preservedDTO.CategorySource != "rule" || preservedDTO.CategoryID == nil || *preservedDTO.CategoryID != customCatID ||
+			preservedDTO.CategorizedByRuleID == nil || *preservedDTO.CategorizedByRuleID != ruleID ||
+			preservedDTO.UserComment == nil || *preservedDTO.UserComment != "updated note only" {
+			t.Fatalf("expected categorized_by_rule_id preserved on non-category PATCH, got %+v", preservedDTO)
+		}
+
+		// Partner + nonexistent UUID -> 404 NOT_FOUND; Partner + чужой manual entry -> 403 FORBIDDEN (zero DB/audit side effects)
+		missingID := uuid.New()
+		for _, path := range []string{"/api/v1/manual-transactions/" + missingID.String()} {
+			rrM1 := doAuthJSONWithHeaders(router, http.MethodPatch, path, partnerA.AccessToken, famAHdr, nil, `{"user_comment":"missing"}`)
+			if rrM1.Code != http.StatusNotFound {
+				t.Fatalf("partner PATCH missing ID expected 404, got %d", rrM1.Code)
+			}
+			rrM2 := doAuthJSONWithHeaders(router, http.MethodDelete, path, partnerA.AccessToken, famAHdr, nil, "")
+			if rrM2.Code != http.StatusNotFound {
+				t.Fatalf("partner DELETE missing ID expected 404, got %d", rrM2.Code)
+			}
+		}
+
+		// Partner + own manual transaction -> 200 PATCH & 204 DELETE; Owner + partner's manual transaction -> 200 PATCH & 204 DELETE
+		rrPManCreate := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", partnerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv7-partner-own-man-1"},
+			fmt.Sprintf(`{"account_id":"%s","amount_minor":-4500,"currency":"RUB","classification":"expense","entry_time":"2026-06-12T10:00:00Z","user_comment":"p-own"}`, accPartnerRUB))
+		if rrPManCreate.Code != http.StatusCreated {
+			t.Fatalf("partner create own manual tx expected 201, got %d (%s)", rrPManCreate.Code, rrPManCreate.Body.String())
+		}
+		var pMan1 api.EntryMutationDTO
+		_ = json.Unmarshal(rrPManCreate.Body.Bytes(), &pMan1)
+
+		if rr := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+pMan1.ID.String(), partnerA.AccessToken, famAHdr, nil, `{"user_comment":"p-own-updated"}`); rr.Code != http.StatusOK {
+			t.Fatalf("partner PATCH own manual tx expected 200, got %d (%s)", rr.Code, rr.Body.String())
+		}
+		if rr := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/manual-transactions/"+pMan1.ID.String(), partnerA.AccessToken, famAHdr, nil, ""); rr.Code != http.StatusNoContent {
+			t.Fatalf("partner DELETE own manual tx expected 204, got %d (%s)", rr.Code, rr.Body.String())
+		}
+
+		rrPManCreate2 := doAuthJSONWithHeaders(router, http.MethodPost, "/api/v1/manual-transactions", partnerA.AccessToken, famAHdr,
+			map[string]string{api.HeaderIdempotencyKey: "adv7-partner-own-man-2"},
+			fmt.Sprintf(`{"account_id":"%s","amount_minor":-5500,"currency":"RUB","classification":"expense","entry_time":"2026-06-12T11:00:00Z","user_comment":"p2"}`, accPartnerRUB))
+		if rrPManCreate2.Code != http.StatusCreated {
+			t.Fatalf("partner create 2nd manual tx expected 201, got %d", rrPManCreate2.Code)
+		}
+		var pMan2 api.EntryMutationDTO
+		_ = json.Unmarshal(rrPManCreate2.Body.Bytes(), &pMan2)
+		if rr := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+pMan2.ID.String(), ownerA.AccessToken, famAHdr, nil, `{"user_comment":"owner-edited-partner-tx"}`); rr.Code != http.StatusOK {
+			t.Fatalf("owner PATCH partner manual tx expected 200, got %d (%s)", rr.Code, rr.Body.String())
+		}
+		if rr := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/manual-transactions/"+pMan2.ID.String(), ownerA.AccessToken, famAHdr, nil, ""); rr.Code != http.StatusNoContent {
+			t.Fatalf("owner DELETE partner manual tx expected 204, got %d (%s)", rr.Code, rr.Body.String())
+		}
+
+		// Explicitly changing category_id switches category_source -> 'manual' and clears categorized_by_rule_id
+		rrChangeCat := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+manRuleDTO.ID.String(), ownerA.AccessToken, famAHdr, nil,
+			fmt.Sprintf(`{"category_id":"%s"}`, customCatID))
+		if rrChangeCat.Code != http.StatusOK {
+			t.Fatalf("patch category_id on manual tx expected 200, got %d (%s)", rrChangeCat.Code, rrChangeCat.Body.String())
+		}
+		var changedCatDTO api.EntryMutationDTO
+		_ = json.Unmarshal(rrChangeCat.Body.Bytes(), &changedCatDTO)
+		if changedCatDTO.CategorySource != "manual" || changedCatDTO.CategorizedByRuleID != nil {
+			t.Fatalf("expected category_source='manual' and nil rule ID when category explicitly changed, got %+v", changedCatDTO)
+		}
+
+		// Partner targeting owner's manual entry (non-bank) MUST receive 403 FORBIDDEN without mutating entries/audit
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, ownerA.Family.ID).Scan(&entriesBefore)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, ownerA.Family.ID).Scan(&auditsBefore)
+		if rr := doAuthJSONWithHeaders(router, http.MethodPatch, "/api/v1/manual-transactions/"+manRuleDTO.ID.String(), partnerA.AccessToken, famAHdr, nil, `{"user_comment":"hack"}`); rr.Code != http.StatusForbidden {
+			t.Fatalf("partner PATCH owner manual entry expected 403, got %d", rr.Code)
+		}
+		if rr := doAuthJSONWithHeaders(router, http.MethodDelete, "/api/v1/manual-transactions/"+manRuleDTO.ID.String(), partnerA.AccessToken, famAHdr, nil, ""); rr.Code != http.StatusForbidden {
+			t.Fatalf("partner DELETE owner manual entry expected 403, got %d", rr.Code)
+		}
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.accounting_entries WHERE family_id = $1`, ownerA.Family.ID).Scan(&entriesAfter)
+		_ = adminPool.QueryRow(ctx, `SELECT count(*) FROM public.audit_logs WHERE family_id = $1`, ownerA.Family.ID).Scan(&auditsAfter)
+		if entriesAfter != entriesBefore || auditsAfter != auditsBefore {
+			t.Fatalf("denied partner manual entry access modified DB/audit: entries %d->%d audits %d->%d", entriesBefore, entriesAfter, auditsBefore, auditsAfter)
+		}
+	})
+}

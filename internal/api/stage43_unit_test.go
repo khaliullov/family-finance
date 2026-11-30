@@ -346,3 +346,53 @@ func TestStage43P2RemediationUnit(t *testing.T) {
 		t.Fatalf("expected nil pool / nil authorizer to fail cleanly")
 	}
 }
+
+func TestStage44NullableJSONUnmarshaling(t *testing.T) {
+	// ADV-006: omitted vs explicit null vs string/uuid for nullable PATCH fields
+	var omitted struct {
+		Icon nullableString `json:"icon"`
+		Cat  nullableUUID   `json:"category_id"`
+	}
+	if err := json.Unmarshal([]byte(`{}`), &omitted); err != nil {
+		t.Fatalf("unmarshal omitted failed: %v", err)
+	}
+	if omitted.Icon.Set || omitted.Cat.Set {
+		t.Fatalf("expected omitted fields to have Set=false, got icon=%v cat=%v", omitted.Icon.Set, omitted.Cat.Set)
+	}
+
+	var explicitNull struct {
+		Icon nullableString `json:"icon"`
+		Cat  nullableUUID   `json:"category_id"`
+	}
+	if err := json.Unmarshal([]byte(`{"icon":null,"category_id":null}`), &explicitNull); err != nil {
+		t.Fatalf("unmarshal null failed: %v", err)
+	}
+	if !explicitNull.Icon.Set || explicitNull.Icon.Value != nil {
+		t.Fatalf("expected explicit icon null: Set=true Value=nil, got %+v", explicitNull.Icon)
+	}
+	if !explicitNull.Cat.Set || explicitNull.Cat.Value != nil {
+		t.Fatalf("expected explicit category_id null: Set=true Value=nil, got %+v", explicitNull.Cat)
+	}
+
+	uid := uuid.New()
+	var withValues struct {
+		Icon nullableString `json:"icon"`
+		Cat  nullableUUID   `json:"category_id"`
+	}
+	if err := json.Unmarshal([]byte(`{"icon":"coffee","category_id":"`+uid.String()+`"}`), &withValues); err != nil {
+		t.Fatalf("unmarshal values failed: %v", err)
+	}
+	if !withValues.Icon.Set || withValues.Icon.Value == nil || *withValues.Icon.Value != "coffee" {
+		t.Fatalf("unexpected icon value: %+v", withValues.Icon)
+	}
+	if !withValues.Cat.Set || withValues.Cat.Value == nil || *withValues.Cat.Value != uid {
+		t.Fatalf("unexpected category_id value: %+v", withValues.Cat)
+	}
+
+	if err := json.Unmarshal([]byte(`{"icon":123}`), &omitted); err == nil {
+		t.Fatalf("expected type error on integer icon")
+	}
+	if err := json.Unmarshal([]byte(`{"category_id":"not-a-uuid"}`), &omitted); err == nil {
+		t.Fatalf("expected error on invalid UUID")
+	}
+}

@@ -118,14 +118,16 @@ type CreateManualTransactionInput struct {
 
 // UpdateManualTransactionInput is the strict write DTO for PATCH /api/v1/transactions/manual/{id}.
 type UpdateManualTransactionInput struct {
-	AmountMinor     *int64     `json:"amount_minor,omitempty"`
-	Classification  *string    `json:"classification,omitempty"`
-	CategoryID      *uuid.UUID `json:"category_id,omitempty"`
-	ClearCategory   bool       `json:"clear_category,omitempty"`
-	PayerUserID     *uuid.UUID `json:"payer_user_id,omitempty"`
-	BeneficiaryType *string    `json:"beneficiary_type,omitempty"`
-	EntryTime       *time.Time `json:"entry_time,omitempty"`
-	UserComment     *string    `json:"user_comment,omitempty"`
+	AmountMinor      *int64     `json:"amount_minor,omitempty"`
+	Classification   *string    `json:"classification,omitempty"`
+	CategoryID       *uuid.UUID `json:"category_id,omitempty"`
+	ClearCategory    bool       `json:"clear_category,omitempty"`
+	PayerUserID      *uuid.UUID `json:"payer_user_id,omitempty"`
+	ClearPayerUserID bool       `json:"-"`
+	BeneficiaryType  *string    `json:"beneficiary_type,omitempty"`
+	EntryTime        *time.Time `json:"entry_time,omitempty"`
+	UserComment      *string    `json:"user_comment,omitempty"`
+	ClearUserComment bool       `json:"-"`
 }
 
 // CreateCategoryInput is the strict write DTO for POST /api/v1/categories.
@@ -144,7 +146,9 @@ type UpdateCategoryInput struct {
 	Name        *string    `json:"name,omitempty"`
 	Type        *string    `json:"type,omitempty"`
 	Icon        *string    `json:"icon,omitempty"`
+	ClearIcon   bool       `json:"-"`
 	Color       *string    `json:"color,omitempty"`
+	ClearColor  bool       `json:"-"`
 }
 
 // --- Shared Validation & Lock Helpers ---
@@ -1494,15 +1498,16 @@ func (s *MutationService) UpdateManualTransaction(
 			return fmt.Errorf("lock manual transaction: %w", err)
 		}
 
-		// Immutable bank-backed evidence guard
-		if existing.BankTransactionID != nil || !existing.IsManual {
-			return ConflictWithCode(CodeBankTxImmutable, "bank-backed transactions cannot be edited via manual transaction endpoints")
-		}
-
-		// Ownership authorization: owner OR account owner OR entry payer
+		// Ownership authorization MUST precede bank-immutability error disclosure (ADV-007):
+		// an unauthorized partner must never learn whether an inaccessible entry is bank-backed (409) or manual.
 		isOwn := CanMutatePersonalResource(p, accountOwnerID) || (existing.PayerUserID != nil && *existing.PayerUserID == p.UserID)
 		if !isOwn {
 			return Forbidden("partners cannot edit another family member's manual transaction")
+		}
+
+		// Immutable bank-backed evidence guard
+		if existing.BankTransactionID != nil || !existing.IsManual {
+			return ConflictWithCode(CodeBankTxImmutable, "bank-backed transactions cannot be edited via manual transaction endpoints")
 		}
 
 		newAmount := existing.AmountMinor
@@ -1535,7 +1540,9 @@ func (s *MutationService) UpdateManualTransaction(
 		}
 
 		newComment := existing.UserComment
-		if in.UserComment != nil {
+		if in.ClearUserComment {
+			newComment = nil
+		} else if in.UserComment != nil {
 			newComment, err = normalizeOptionalComment(in.UserComment)
 			if err != nil {
 				return err
@@ -1543,7 +1550,9 @@ func (s *MutationService) UpdateManualTransaction(
 		}
 
 		newPayer := existing.PayerUserID
-		if in.PayerUserID != nil {
+		if in.ClearPayerUserID {
+			newPayer = nil
+		} else if in.PayerUserID != nil {
 			if *in.PayerUserID != p.UserID && p.Role != RoleOwner {
 				return Forbidden("partners cannot reassign payer_user_id to another family member")
 			}
@@ -1555,16 +1564,19 @@ func (s *MutationService) UpdateManualTransaction(
 
 		newCatID := existing.CategoryID
 		newCatSrc := existing.CategorySource
+		newCatRuleID := existing.CategorizedByRuleID
 		newCatReason := existing.CategorizationReason
 		newCatAt := existing.CategorizedAt
 		if in.ClearCategory {
 			newCatID = nil
 			newCatSrc = "none"
+			newCatRuleID = nil
 			newCatReason = nil
 			newCatAt = nil
 		} else if in.CategoryID != nil {
 			newCatID = in.CategoryID
 			newCatSrc = "manual"
+			newCatRuleID = nil
 			r := "manual transaction update"
 			newCatReason = &r
 			now := time.Now().UTC()
@@ -1577,13 +1589,13 @@ func (s *MutationService) UpdateManualTransaction(
 			    classification = $4,
 			    category_id = $5,
 			    category_source = $6,
-			    categorized_by_rule_id = NULL,
-			    categorization_reason = $7,
-			    categorized_at = $8,
-			    payer_user_id = $9,
-			    beneficiary_type = $10,
-			    entry_time = $11,
-			    user_comment = $12,
+			    categorized_by_rule_id = $7,
+			    categorization_reason = $8,
+			    categorized_at = $9,
+			    payer_user_id = $10,
+			    beneficiary_type = $11,
+			    entry_time = $12,
+			    user_comment = $13,
 			    updated_at = NOW()
 			WHERE family_id = $1 AND id = $2
 			RETURNING id, bank_transaction_id, account_id, category_id, category_source,
@@ -1593,7 +1605,7 @@ func (s *MutationService) UpdateManualTransaction(
 			          is_split, is_manual, created_at, updated_at
 		`,
 			p.FamilyID, entryID, newAmount, newClass, newCatID, newCatSrc,
-			newCatReason, newCatAt, newPayer, newBenef, newTime, newComment,
+			newCatRuleID, newCatReason, newCatAt, newPayer, newBenef, newTime, newComment,
 		)
 		updated, err := scanEntryMutationDTO(updatedRow)
 		if err != nil {
@@ -1684,13 +1696,14 @@ func (s *MutationService) DeleteManualTransaction(
 			return fmt.Errorf("lock manual transaction for delete: %w", err)
 		}
 
-		if existing.BankTransactionID != nil || !existing.IsManual {
-			return ConflictWithCode(CodeBankTxImmutable, "bank-backed transactions cannot be deleted")
-		}
-
+		// Ownership authorization MUST precede bank-immutability error disclosure (ADV-007).
 		isOwn := CanMutatePersonalResource(p, accountOwnerID) || (existing.PayerUserID != nil && *existing.PayerUserID == p.UserID)
 		if !isOwn {
 			return Forbidden("partners cannot delete another family member's manual transaction")
+		}
+
+		if existing.BankTransactionID != nil || !existing.IsManual {
+			return ConflictWithCode(CodeBankTxImmutable, "bank-backed transactions cannot be deleted")
 		}
 
 		tag, err := tx.Exec(ctx, `
@@ -2903,11 +2916,15 @@ func (s *MutationService) UpdateCategory(
 			newType = *in.Type
 		}
 		newIcon := existing.Icon
-		if in.Icon != nil {
+		if in.ClearIcon {
+			newIcon = nil
+		} else if in.Icon != nil {
 			newIcon = in.Icon
 		}
 		newColor := existing.Color
-		if in.Color != nil {
+		if in.ClearColor {
+			newColor = nil
+		} else if in.Color != nil {
 			newColor = in.Color
 		}
 		newName, newType, newIcon, newColor, err = validateCategoryFields(newName, newType, newIcon, newColor)
@@ -2927,7 +2944,10 @@ func (s *MutationService) UpdateCategory(
 			if !ok {
 				return NotFound("parent category was not found")
 			}
-			if parent.IsArchived {
+			// Allow updating an already-parented active child under an archived parent (ADV-006),
+			// while continuing to block assigning an archived category as a NEW parent.
+			parentChanging := existing.ParentID == nil || *existing.ParentID != *newParentID
+			if parentChanging && parent.IsArchived {
 				return ConflictWithCode(CodeCategoryArchived, "cannot assign an archived category as parent")
 			}
 			if parent.Type != newType {
@@ -2978,11 +2998,15 @@ func (s *MutationService) UpdateCategory(
 			"name":      existing.Name,
 			"type":      existing.Type,
 			"parent_id": existing.ParentID,
+			"icon":      existing.Icon,
+			"color":     existing.Color,
 		})
 		newJSON, _ := json.Marshal(map[string]any{
 			"name":      updated.Name,
 			"type":      updated.Type,
 			"parent_id": updated.ParentID,
+			"icon":      updated.Icon,
+			"color":     updated.Color,
 		})
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO public.audit_logs (family_id, user_id, entity_type, entity_id, action, old_values, new_values)

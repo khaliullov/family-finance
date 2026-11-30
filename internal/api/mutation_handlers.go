@@ -96,6 +96,25 @@ func (n *nullableUUID) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type nullableString struct {
+	Set   bool
+	Value *string
+}
+
+func (n *nullableString) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		n.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	n.Value = &s
+	return nil
+}
+
 type setEntryCategoryRequest struct {
 	CategoryID nullableUUID `json:"category_id"`
 	Reason     string       `json:"reason,omitempty"`
@@ -129,14 +148,23 @@ type createManualTransactionHTTPRequest struct {
 }
 
 type updateManualTransactionHTTPRequest struct {
-	AmountMinor     *int64     `json:"amount_minor,omitempty"`
-	Classification  *string    `json:"classification,omitempty"`
-	CategoryID      *uuid.UUID `json:"category_id,omitempty"`
-	ClearCategory   bool       `json:"clear_category,omitempty"`
-	PayerUserID     *uuid.UUID `json:"payer_user_id,omitempty"`
-	BeneficiaryType *string    `json:"beneficiary_type,omitempty"`
-	EntryTime       *string    `json:"entry_time,omitempty"`
-	UserComment     *string    `json:"user_comment,omitempty"`
+	AmountMinor     *int64         `json:"amount_minor,omitempty"`
+	Classification  *string        `json:"classification,omitempty"`
+	CategoryID      nullableUUID   `json:"category_id,omitempty"`
+	ClearCategory   bool           `json:"clear_category,omitempty"`
+	PayerUserID     nullableUUID   `json:"payer_user_id,omitempty"`
+	BeneficiaryType *string        `json:"beneficiary_type,omitempty"`
+	EntryTime       *string        `json:"entry_time,omitempty"`
+	UserComment     nullableString `json:"user_comment,omitempty"`
+}
+
+type updateCategoryHTTPRequest struct {
+	ParentID    nullableUUID   `json:"parent_id,omitempty"`
+	ClearParent bool           `json:"clear_parent,omitempty"`
+	Name        *string        `json:"name,omitempty"`
+	Type        *string        `json:"type,omitempty"`
+	Icon        nullableString `json:"icon,omitempty"`
+	Color       nullableString `json:"color,omitempty"`
 }
 
 type replaceSplitsHTTPRequest struct {
@@ -463,14 +491,20 @@ func (h *MutationHandler) HandleUpdateManualTransaction(w http.ResponseWriter, r
 	}
 
 	input := UpdateManualTransactionInput{
-		AmountMinor:     req.AmountMinor,
-		Classification:  req.Classification,
-		CategoryID:      req.CategoryID,
-		ClearCategory:   req.ClearCategory,
-		PayerUserID:     req.PayerUserID,
-		BeneficiaryType: req.BeneficiaryType,
-		EntryTime:       parsedTime,
-		UserComment:     req.UserComment,
+		AmountMinor:      req.AmountMinor,
+		Classification:   req.Classification,
+		CategoryID:       req.CategoryID.Value,
+		ClearCategory:    req.ClearCategory || (req.CategoryID.Set && req.CategoryID.Value == nil),
+		PayerUserID:      req.PayerUserID.Value,
+		ClearPayerUserID: req.PayerUserID.Set && req.PayerUserID.Value == nil,
+		BeneficiaryType:  req.BeneficiaryType,
+		EntryTime:        parsedTime,
+		UserComment:      req.UserComment.Value,
+		ClearUserComment: req.UserComment.Set && req.UserComment.Value == nil,
+	}
+	if req.CategoryID.Set && req.CategoryID.Value != nil && req.ClearCategory {
+		input.ClearCategory = true
+		input.CategoryID = req.CategoryID.Value
 	}
 	dto, err := h.svc.UpdateManualTransaction(r.Context(), p, entryID, input)
 	if err != nil {
@@ -812,12 +846,22 @@ func (h *MutationHandler) HandleUpdateCategory(w http.ResponseWriter, r *http.Re
 		WriteError(w, r, err)
 		return
 	}
-	var req UpdateCategoryInput
+	var req updateCategoryHTTPRequest
 	if err := DecodeStrictJSON(w, r, DefaultMaxJSONBodyBytes, &req); err != nil {
 		WriteError(w, r, err)
 		return
 	}
-	dto, err := h.svc.UpdateCategory(r.Context(), p, catID, req)
+	input := UpdateCategoryInput{
+		ParentID:    req.ParentID.Value,
+		ClearParent: req.ClearParent || (req.ParentID.Set && req.ParentID.Value == nil),
+		Name:        req.Name,
+		Type:        req.Type,
+		Icon:        req.Icon.Value,
+		ClearIcon:   req.Icon.Set && req.Icon.Value == nil,
+		Color:       req.Color.Value,
+		ClearColor:  req.Color.Set && req.Color.Value == nil,
+	}
+	dto, err := h.svc.UpdateCategory(r.Context(), p, catID, input)
 	if err != nil {
 		WriteError(w, r, err)
 		return

@@ -6,6 +6,10 @@
 **Database Engine & Migration State:** PostgreSQL `16.16` (`aarch64-unknown-linux-musl`), `schema_migrations` upgraded cleanly `28 -> 29` (`dirty = false`)  
 **Audit Status:** Implementation & verification complete; **Stage 4.3 remains `CONDITIONAL PASS` pending independent adversarial re-audit**. (`P3` findings `ADV-006`–`ADV-008` were excluded from this P2 remediation scope.)
 
+> [!NOTE]
+> **Post-Commit Closure Cross-Reference (2026-11-30, `ADV-008`):**
+> Following creation of this report, the Stage 4.3 P2 remediation was committed & pushed at `3395c26c43ff4dd12004b5e46267e729e0b7d319` (`master...origin/master`), independently re-audited with verdict **`PASS`** for `ADV-001`–`ADV-005`, and followed by Stage 4.4 P3 remediation (`ADV-006`–`ADV-008`) documented in [STAGE_4_4_P3_REMEDIATION_REPORT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_4_4_P3_REMEDIATION_REPORT.md).
+
 ---
 
 ## 1. Protected Files Integrity Verification

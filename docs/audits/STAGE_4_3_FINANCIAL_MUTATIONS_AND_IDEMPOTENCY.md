@@ -4,6 +4,10 @@
 
 **`STAGE 4.3 PASS`**
 
+> [!NOTE]
+> **Dated Errata & Superseding Status Amendment (2026-11-30, Stage 4.4 `ADV-008`):**
+> The `STAGE 4.3 PASS`, `HEAD == 9052bd24...`, `"Uncommitted and unpushed"`, and `version = 28` metadata preserved in this report reflect the pre-commit snapshot prior to commit `3f2993d0ad18e33c186de22796274c7f0b93d57a`. That commit was subsequently audited in [STAGE_4_3_INDEPENDENT_ADVERSARIAL_AUDIT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_4_3_INDEPENDENT_ADVERSARIAL_AUDIT.md) (`24e78aa61cd864611da080a1282225b4cae59af7`, `CONDITIONAL PASS`), P2 findings (`ADV-001`–`ADV-005`) were remediated in `3395c26c43ff4dd12004b5e46267e729e0b7d319` (`PASS` on second independent audit; Migration `000029`), and P3 findings (`ADV-006`–`ADV-008`) are addressed in [STAGE_4_4_P3_REMEDIATION_REPORT.md](file:///Volumes/work/work/go/family-finance/docs/audits/STAGE_4_4_P3_REMEDIATION_REPORT.md). Additionally, Section 4 rows historically marked `Idempotency-Key: Optional` do not accept/persist `Idempotency-Key` at runtime (aligned with [v1.yaml](file:///Volumes/work/work/go/family-finance/docs/openapi/v1.yaml)); only the 8 rows marked **Required** enforce `Idempotency-Key`.
+
 All Stage 4.3 financial mutation endpoints, persistent PostgreSQL-backed HTTP idempotency (`Migration 000028`), owner-only custom category soft-archival (Option A), thin transactional `*Tx` service helpers, RBAC/tenant isolation, concurrency barrier tests, Stage 4.2 financial reconciliation checks, OpenAPI 3.1 contract updates, and independent adversarial audit remediations have been implemented and verified against live PostgreSQL `16.16`.
 
 ---
@@ -68,7 +72,7 @@ All Stage 4.3 financial mutation endpoints, persistent PostgreSQL-backed HTTP id
 | `POST` | `/api/v1/categories/{id}/archive` | `HandleArchiveCategory` | Optional | `200, 400, 401, 403, 404` |
 | `DELETE` | `/api/v1/categories/{id}` | `HandleArchiveCategory` (alias) | Optional | `200, 400, 401, 403, 404` |
 
-*(Note: Manual transactions are mounted at `/api/v1/manual-transactions` to prevent Go 1.22+ `http.ServeMux` wildcard ambiguity with `DELETE /api/v1/transactions/{id}/splits`.)*
+*(Note: Manual transactions are mounted at `/api/v1/manual-transactions` to prevent Go 1.22+ `http.ServeMux` wildcard ambiguity with `DELETE /api/v1/transactions/{id}/splits`. Per `FINDING-4.3-ADV-008` clarification on 2026-11-30: the 9 `PATCH`/`DELETE`/`archive` entries historically labeled `Optional` above are **Not supported (ignored)** at runtime to match OpenAPI `docs/openapi/v1.yaml`; only the 8 routes marked **Required** use `IdempotencyStore`.)*
 
 ---
 
