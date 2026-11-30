@@ -884,23 +884,13 @@ func resolveCrossSourceMatch(
 			cardAmbiguous = true
 		}
 
-		// Evaluate unified merchant identity (ADV-71R1-001): generic shared merchant_name never
-		// overrides conflicting qualifiers in raw_description (e.g. Yandex.Market vs Yandex.Taxi).
+		// Evaluate unified merchant identity (ADV-71R1-001 / ADV-71R2-001):
+		// Canonical EvaluateMerchantMatch governs all pending settlement and cancellation transitions
+		// with no comment-suffix override. CSV " - " comment stripping is permitted strictly for
+		// same-status exact duplicates when merchant_name metadata has no unshared or conflicting tokens.
 		ev := domain.EvaluateMerchantMatch(incomingMerchantPtr, rawDesc, c.bt.MerchantName, c.bt.RawDescription)
 		descCrossMatch := domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc)
-		merchantOnlyConflict := false
-		if incomingMerchantPtr != nil && c.bt.MerchantName != nil &&
-			strings.TrimSpace(*incomingMerchantPtr) != "" && strings.TrimSpace(*c.bt.MerchantName) != "" {
-			mEv := domain.EvaluateMerchantMatch(incomingMerchantPtr, "", c.bt.MerchantName, "")
-			if mEv.Classification == domain.MerchantContradictory || mEv.HasConflictingTokens {
-				merchantOnlyConflict = true
-			}
-		}
-		csvCommentDescMatch := descCrossMatch && !ev.HasConflictingTokens && !merchantOnlyConflict
 		c.confidence = ev.Classification
-		if ev.Classification == domain.MerchantContradictory && !csvCommentDescMatch {
-			continue
-		}
 
 		c.txDiff = absDuration(c.bt.TransactionTime, dto.TransactionTime)
 		txClose := c.txDiff <= 2*time.Second
@@ -914,12 +904,24 @@ func resolveCrossSourceMatch(
 					continue
 				}
 				if btCardInconsistent {
+					if ev.Classification == domain.MerchantContradictory && !descCrossMatch {
+						continue
+					}
 					c.unresolvedReason = "internal_card_inconsistency"
 					unresolvedPending = append(unresolvedPending, c)
 					continue
 				}
 				if hardCardIDConflict || hardCardMaskConflict {
 					// Hard card conflict: different card on multi-card account, cannot match.
+					continue
+				}
+				if ev.Classification == domain.MerchantContradictory {
+					if descCrossMatch {
+						// Contradictory merchant on shared CSV " - " comment prefix (e.g. generic "Purchase"
+						// vs "Purchase - Hotel"): fail closed without settling and emit discrepancy (ADV-71R2-001).
+						c.unresolvedReason = "merchant_ambiguous_or_conflicting"
+						unresolvedPending = append(unresolvedPending, c)
+					}
 					continue
 				}
 
@@ -942,13 +944,13 @@ func resolveCrossSourceMatch(
 					unresolvedPending = append(unresolvedPending, c)
 					continue
 				}
-				merchantEligible := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) || csvCommentDescMatch
+				merchantEligible := ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch
 				if !merchantEligible {
 					c.unresolvedReason = "merchant_ambiguous_or_conflicting"
 					unresolvedPending = append(unresolvedPending, c)
 					continue
 				}
-				if ev.Classification == domain.MerchantProbableMatch && !csvCommentDescMatch && !c.amountExact {
+				if ev.Classification == domain.MerchantProbableMatch && !c.amountExact {
 					c.unresolvedReason = "probable_merchant_amount_mismatch"
 					unresolvedPending = append(unresolvedPending, c)
 					continue
@@ -968,12 +970,14 @@ func resolveCrossSourceMatch(
 				continue
 			}
 
-			// Pending -> Cancelled requires exact financial identity, card compatibility, merchant eligibility, and bounded lifecycle timing.
+			// Pending -> Cancelled requires strict canonical merchant eligibility (no suffix bridge).
+			if ev.Classification == domain.MerchantContradictory {
+				continue
+			}
 			if btCardInconsistent || hardCardIDConflict || hardCardMaskConflict || cardAmbiguous {
 				continue
 			}
-			merchantEligible := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) || csvCommentDescMatch
-			if !merchantEligible {
+			if !ev.AutoSettleEligible || ev.Classification < domain.MerchantProbableMatch {
 				continue
 			}
 			if !c.amountExact || !domain.IsWithinLifecycleTimeWindow(c.bt.TransactionTime, dto.TransactionTime, dto.SettledTime, false) {
@@ -988,16 +992,7 @@ func resolveCrossSourceMatch(
 		}
 
 		// Non-pending or already external_id-owned row: hard card conflict rejects candidate.
-		if hardCardIDConflict || hardCardMaskConflict || btCardInconsistent {
-			continue
-		}
-		if cardAmbiguous {
-			continue
-		}
-		sameStatusCompatibleMerchant := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) ||
-			csvCommentDescMatch ||
-			(c.matchedByHash && !ev.HasConflictingTokens)
-		if !sameStatusCompatibleMerchant {
+		if hardCardIDConflict || hardCardMaskConflict || btCardInconsistent || cardAmbiguous {
 			continue
 		}
 
@@ -1007,9 +1002,23 @@ func resolveCrossSourceMatch(
 		if c.bt.AccountAmount.AmountMinor() != accountMinor || !strings.EqualFold(c.bt.AccountAmount.Currency(), accountCurrency) {
 			continue
 		}
-		if txClose {
-			exactMatches = append(exactMatches, c)
+		if !txClose {
+			continue
 		}
+
+		sameStatusCommentBridge := c.bt.BookingStatus == bookingStatus &&
+			c.amountExact &&
+			descCrossMatch &&
+			!ev.HasConflictingTokens &&
+			sameStatusMerchantNamesCompatible(c.bt.MerchantName, incomingMerchantPtr)
+
+		sameStatusCompatibleMerchant := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) ||
+			sameStatusCommentBridge ||
+			(c.matchedByHash && ev.Classification != domain.MerchantContradictory && !ev.HasConflictingTokens)
+		if !sameStatusCompatibleMerchant {
+			continue
+		}
+		exactMatches = append(exactMatches, c)
 	}
 
 	recordDiscrepancy := func(btID uuid.UUID, field, recorded, incoming string) error {
@@ -1345,6 +1354,24 @@ func onlineAccountHasMultipleCards(
 		return false, fmt.Errorf("error iterating account card masks: %w", err)
 	}
 	return len(masks) >= 2, nil
+}
+
+// sameStatusMerchantNamesCompatible enforces that the CSV " - " comment-suffix bridge on exact
+// same-status duplicates never pairs a transaction carrying unshared significant merchant_name
+// metadata with a row lacking it or carrying a different merchant.
+func sameStatusMerchantNamesCompatible(a, b *string) bool {
+	ca := domain.CleanMerchantName(a)
+	cb := domain.CleanMerchantName(b)
+	tokA := domain.TokenizeSignificantMerchant(ca)
+	tokB := domain.TokenizeSignificantMerchant(cb)
+	if len(tokA) == 0 && len(tokB) == 0 {
+		return ca == cb
+	}
+	if len(tokA) == 0 || len(tokB) == 0 {
+		return false
+	}
+	mEv := domain.EvaluateMerchantMatch(a, "", b, "")
+	return mEv.AutoSettleEligible && mEv.Classification >= domain.MerchantNormalizedMatch
 }
 
 func countRemainingCompatibleOnline(
