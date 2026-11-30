@@ -710,6 +710,29 @@ func resolveCrossSourceMatch(
 		lookupFPs = append(lookupFPs, pendingFPs...)
 	}
 
+	// Resolve incoming card mask and account card cardinality once so CSV pending <-> Online posted
+	// matching enforces uniform card-identity fail-closed checks (ADV-71R1-001).
+	var incomingCardMask *string
+	if cardID != nil {
+		var mask *string
+		err := tx.QueryRow(ctx, `
+			SELECT masked_pan
+			FROM public.cards
+			WHERE family_id = $1 AND account_id = $2 AND id = $3
+		`, familyID, accountID, *cardID).Scan(&mask)
+		if err != nil && err != pgx.ErrNoRows {
+			return false, fmt.Errorf("failed to query incoming card mask: %w", err)
+		}
+		if mask != nil && strings.TrimSpace(*mask) != "" {
+			trimmed := strings.TrimSpace(*mask)
+			incomingCardMask = &trimmed
+		}
+	}
+	multiCardAccount, err := onlineAccountHasMultipleCards(ctx, tx, familyID, accountID, incomingCardMask)
+	if err != nil {
+		return false, err
+	}
+
 	// Anchor time-window search on authoritative TransactionTime (operation timestamp), never batch SettledTime (ADV-71-001).
 	txRefTime := dto.TransactionTime.UTC()
 
@@ -719,6 +742,7 @@ func resolveCrossSourceMatch(
 		       bt.amount_minor, bt.currency, bt.account_amount_minor, bt.account_currency,
 		       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time, bt.created_at,
 		       bt.merchant_name, bt.raw_description, bt.mcc, bt.bank_category,
+		       bt.card_mask, c.masked_pan,
 		       (
 		           bt.fingerprint_hash = ANY($6)
 		           OR EXISTS (
@@ -731,6 +755,7 @@ func resolveCrossSourceMatch(
 		           )
 		       ) AS matched_by_hash
 		FROM public.bank_transactions bt
+		LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
 		WHERE bt.family_id = $1
 		  AND bt.account_id = $2
 		  AND UPPER(bt.account_currency) = UPPER($4)
@@ -770,10 +795,17 @@ func resolveCrossSourceMatch(
 	defer rows.Close()
 
 	type candidate struct {
-		bt            domain.BankTransaction
-		matchedByHash bool
-		txDiff        time.Duration
-		amountExact   bool
+		bt                 domain.BankTransaction
+		cardMask           *string
+		cardMaskedPan      *string
+		matchedByHash      bool
+		txDiff             time.Duration
+		amountExact        bool
+		confidence         domain.MerchantMatchClassification
+		cardAmbiguous      bool
+		autoSettleInelig   bool
+		unresolvedReason   string
+		exactAmountForSame bool
 	}
 	var allCandidates []candidate
 	for rows.Next() {
@@ -786,6 +818,7 @@ func resolveCrossSourceMatch(
 			&amtMinor, &cur, &accMinor, &accCur,
 			&status, &c.bt.OperationType, &c.bt.TransactionTime, &c.bt.PostedTime, &c.bt.CreatedAt,
 			&c.bt.MerchantName, &c.bt.RawDescription, &c.bt.MCC, &c.bt.BankCategory,
+			&c.cardMask, &c.cardMaskedPan,
 			&c.matchedByHash,
 		); err != nil {
 			return false, fmt.Errorf("failed to scan cross-source candidate: %w", err)
@@ -800,8 +833,15 @@ func resolveCrossSourceMatch(
 	}
 	rows.Close()
 
+	var incomingMerchantPtr *string
+	if trimmedMerchant := strings.TrimSpace(dto.MerchantName); trimmedMerchant != "" {
+		incomingMerchantPtr = &trimmedMerchant
+	}
+
 	var exactMatches []candidate
 	var settlementPending []candidate
+	var unresolvedPending []candidate
+	var tiedAmbiguousPending []candidate
 	for _, c := range allCandidates {
 		if claimedExistingIDs[c.bt.ID] {
 			continue
@@ -809,15 +849,56 @@ func resolveCrossSourceMatch(
 		if extIDPtr != nil && c.bt.ExternalID != nil && *c.bt.ExternalID != *extIDPtr {
 			continue
 		}
-		if cardID != nil && c.bt.CardID != nil && *cardID != *c.bt.CardID {
-			continue
+
+		// Evaluate internal DB card metadata consistency (bt.card_mask vs c.masked_pan)
+		btCardInconsistent := false
+		var effectiveCandMask *string
+		btMaskTrim := ""
+		if c.cardMask != nil {
+			btMaskTrim = strings.TrimSpace(*c.cardMask)
+		}
+		cardPanTrim := ""
+		if c.cardMaskedPan != nil {
+			cardPanTrim = strings.TrimSpace(*c.cardMaskedPan)
+		}
+		if btMaskTrim != "" {
+			effectiveCandMask = c.cardMask
+			if cardPanTrim != "" {
+				okInternal, ambigInternal := domain.EvaluateCardMaskCompatibility(c.cardMask, c.cardMaskedPan, false)
+				if !okInternal || ambigInternal {
+					btCardInconsistent = true
+				}
+			}
+		} else if cardPanTrim != "" {
+			effectiveCandMask = c.cardMaskedPan
 		}
 
-		descMatch := domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc)
-		merchantMatch := c.bt.MerchantName != nil && strings.TrimSpace(*c.bt.MerchantName) != "" &&
-			strings.TrimSpace(dto.MerchantName) != "" &&
-			domain.DescriptionsMatchCrossSource(*c.bt.MerchantName, dto.MerchantName)
-		if !descMatch && !merchantMatch {
+		// Check card identity: hard card_id or card_mask conflict rejects the candidate.
+		hardCardIDConflict := cardID != nil && c.bt.CardID != nil && *cardID != *c.bt.CardID
+		isPendingTransition := c.bt.BookingStatus == domain.StatusPending && c.bt.ExternalID == nil &&
+			(bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled)
+		requireBothMasks := multiCardAccount && isPendingTransition
+		cardOK, cardAmbiguous := domain.EvaluateCardMaskCompatibility(incomingCardMask, effectiveCandMask, requireBothMasks)
+		hardCardMaskConflict := !cardOK && !cardAmbiguous
+		if btCardInconsistent {
+			cardAmbiguous = true
+		}
+
+		// Evaluate unified merchant identity (ADV-71R1-001): generic shared merchant_name never
+		// overrides conflicting qualifiers in raw_description (e.g. Yandex.Market vs Yandex.Taxi).
+		ev := domain.EvaluateMerchantMatch(incomingMerchantPtr, rawDesc, c.bt.MerchantName, c.bt.RawDescription)
+		descCrossMatch := domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc)
+		merchantOnlyConflict := false
+		if incomingMerchantPtr != nil && c.bt.MerchantName != nil &&
+			strings.TrimSpace(*incomingMerchantPtr) != "" && strings.TrimSpace(*c.bt.MerchantName) != "" {
+			mEv := domain.EvaluateMerchantMatch(incomingMerchantPtr, "", c.bt.MerchantName, "")
+			if mEv.Classification == domain.MerchantContradictory || mEv.HasConflictingTokens {
+				merchantOnlyConflict = true
+			}
+		}
+		csvCommentDescMatch := descCrossMatch && !ev.HasConflictingTokens && !merchantOnlyConflict
+		c.confidence = ev.Classification
+		if ev.Classification == domain.MerchantContradictory && !csvCommentDescMatch {
 			continue
 		}
 
@@ -827,19 +908,58 @@ func resolveCrossSourceMatch(
 			c.bt.Amount.AmountMinor() == opMinor &&
 			strings.EqualFold(c.bt.Amount.Currency(), opCurrency)
 
-		if c.bt.BookingStatus == domain.StatusPending && c.bt.ExternalID == nil &&
-			(bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled) {
+		if isPendingTransition {
 			if bookingStatus == domain.StatusPosted {
 				if !domain.IsWithinLifecycleTimeWindow(c.bt.TransactionTime, dto.TransactionTime, dto.SettledTime, true) {
 					continue
 				}
-				if !domain.IsSettlementAmountWithinBounds(
+				if btCardInconsistent {
+					c.unresolvedReason = "internal_card_inconsistency"
+					unresolvedPending = append(unresolvedPending, c)
+					continue
+				}
+				if hardCardIDConflict || hardCardMaskConflict {
+					// Hard card conflict: different card on multi-card account, cannot match.
+					continue
+				}
+
+				amountInBounds := domain.IsSettlementAmountWithinBounds(
 					c.bt.AccountAmount.AmountMinor(), accountMinor, c.bt.AccountAmount.Currency(), accountCurrency,
 					c.bt.Amount.AmountMinor(), opMinor, c.bt.Amount.Currency(), opCurrency,
 					c.bt.MCC, dto.MCC,
-				) {
+				)
+
+				// Exact-amount identical stopword-only holds (e.g. multiple "Taxi Co" -60000 holds) tie into
+				// ambiguous_pending_candidates fail-closed bucket cleanly.
+				sameCanonicalDesc := domain.CanonicalizeDescription(c.bt.RawDescription) == domain.CanonicalizeDescription(rawDesc)
+				if c.amountExact && !cardAmbiguous && sameCanonicalDesc && !ev.HasConflictingTokens && ev.Classification == domain.MerchantAmbiguous {
+					tiedAmbiguousPending = append(tiedAmbiguousPending, c)
 					continue
 				}
+
+				if cardAmbiguous {
+					c.unresolvedReason = "card_identity_ambiguous"
+					unresolvedPending = append(unresolvedPending, c)
+					continue
+				}
+				merchantEligible := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) || csvCommentDescMatch
+				if !merchantEligible {
+					c.unresolvedReason = "merchant_ambiguous_or_conflicting"
+					unresolvedPending = append(unresolvedPending, c)
+					continue
+				}
+				if ev.Classification == domain.MerchantProbableMatch && !csvCommentDescMatch && !c.amountExact {
+					c.unresolvedReason = "probable_merchant_amount_mismatch"
+					unresolvedPending = append(unresolvedPending, c)
+					continue
+				}
+				if !amountInBounds {
+					c.unresolvedReason = "amount_out_of_bounds"
+					unresolvedPending = append(unresolvedPending, c)
+					continue
+				}
+
+				c.cardAmbiguous = cardAmbiguous
 				if txClose && c.amountExact {
 					exactMatches = append(exactMatches, c)
 				} else {
@@ -848,7 +968,14 @@ func resolveCrossSourceMatch(
 				continue
 			}
 
-			// Pending -> Cancelled requires exact financial identity and bounded lifecycle timing.
+			// Pending -> Cancelled requires exact financial identity, card compatibility, merchant eligibility, and bounded lifecycle timing.
+			if btCardInconsistent || hardCardIDConflict || hardCardMaskConflict || cardAmbiguous {
+				continue
+			}
+			merchantEligible := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) || csvCommentDescMatch
+			if !merchantEligible {
+				continue
+			}
 			if !c.amountExact || !domain.IsWithinLifecycleTimeWindow(c.bt.TransactionTime, dto.TransactionTime, dto.SettledTime, false) {
 				continue
 			}
@@ -857,6 +984,20 @@ func resolveCrossSourceMatch(
 			} else {
 				settlementPending = append(settlementPending, c)
 			}
+			continue
+		}
+
+		// Non-pending or already external_id-owned row: hard card conflict rejects candidate.
+		if hardCardIDConflict || hardCardMaskConflict || btCardInconsistent {
+			continue
+		}
+		if cardAmbiguous {
+			continue
+		}
+		sameStatusCompatibleMerchant := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) ||
+			csvCommentDescMatch ||
+			(c.matchedByHash && !ev.HasConflictingTokens)
+		if !sameStatusCompatibleMerchant {
 			continue
 		}
 
@@ -902,6 +1043,13 @@ func resolveCrossSourceMatch(
 			DetectedAt:        now,
 		})
 		return nil
+	}
+
+	nonBoundsUnresolvedCount := 0
+	for _, u := range unresolvedPending {
+		if u.unresolvedReason != "amount_out_of_bounds" {
+			nonBoundsUnresolvedCount++
+		}
 	}
 
 	if len(exactMatches) > 0 {
@@ -992,6 +1140,21 @@ func resolveCrossSourceMatch(
 		}
 
 		chosen := bestTier[0]
+		if chosen.bt.BookingStatus == domain.StatusPending && (bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled) &&
+			(len(settlementPending) > 0 || len(tiedAmbiguousPending) > 0 || nonBoundsUnresolvedCount > 0) {
+			totalCompeting := 1 + len(settlementPending) + len(tiedAmbiguousPending) + nonBoundsUnresolvedCount
+			if err := recordDiscrepancy(
+				chosen.bt.ID,
+				"cross_source_identity",
+				SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", totalCompeting)),
+				SanitizeDiscrepancyValue(rawDesc),
+			); err != nil {
+				return false, err
+			}
+			stats.TransactionsSkipped++
+			return true, nil
+		}
+
 		claimedExistingIDs[chosen.bt.ID] = true
 
 		if chosen.bt.IsTerminal() && chosen.bt.BookingStatus != bookingStatus {
@@ -1051,7 +1214,7 @@ func resolveCrossSourceMatch(
 		return true, nil
 	}
 
-	if len(settlementPending) == 1 {
+	if len(settlementPending) == 1 && len(tiedAmbiguousPending) == 0 && nonBoundsUnresolvedCount == 0 {
 		chosen := settlementPending[0]
 		claimedExistingIDs[chosen.bt.ID] = true
 
@@ -1078,12 +1241,20 @@ func resolveCrossSourceMatch(
 			stats.TransactionsUpdated++
 			return true, nil
 		}
-	} else if len(settlementPending) > 1 {
-		// Fail closed on ambiguous CSV holds rather than silently merging or double-counting
+	} else if len(settlementPending)+len(tiedAmbiguousPending)+nonBoundsUnresolvedCount > 1 &&
+		(len(settlementPending) > 0 || len(tiedAmbiguousPending) > 1) {
+		// Fail closed on ambiguous/competing pending holds rather than silently merging or double-counting
+		var repID uuid.UUID
+		totalAmb := len(settlementPending) + len(tiedAmbiguousPending) + nonBoundsUnresolvedCount
+		if len(settlementPending) > 0 {
+			repID = settlementPending[0].bt.ID
+		} else {
+			repID = tiedAmbiguousPending[0].bt.ID
+		}
 		if err := recordDiscrepancy(
-			settlementPending[0].bt.ID,
+			repID,
 			"cross_source_identity",
-			SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", len(settlementPending))),
+			SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", totalAmb)),
 			SanitizeDiscrepancyValue(rawDesc),
 		); err != nil {
 			return false, err
@@ -1092,7 +1263,88 @@ func resolveCrossSourceMatch(
 		return true, nil
 	}
 
+	// Unresolved pending hold candidates (e.g., amount variance outside policy bounds such as
+	// Hotel Deposit without MCC/auth_id, card identity ambiguity, internal DB card inconsistency,
+	// or ambiguous/conflicting merchant qualifiers): fail closed by leaving both transactions
+	// intact/unresolved AND emitting explicit reconciliation_discrepancies (ADV-71R1-001).
+	if len(unresolvedPending) > 0 || len(tiedAmbiguousPending) == 1 {
+		var rep candidate
+		var reason string
+		if len(unresolvedPending) > 0 {
+			rep = unresolvedPending[0]
+			reason = rep.unresolvedReason
+		} else {
+			rep = tiedAmbiguousPending[0]
+			reason = "merchant_ambiguous_or_conflicting"
+		}
+		if err := recordDiscrepancy(
+			rep.bt.ID,
+			"cross_source_identity",
+			SanitizeDiscrepancyValue(fmt.Sprintf("pending_settlement_unresolved:%s", reason)),
+			SanitizeDiscrepancyValue(fmt.Sprintf("%d %s | %s", accountMinor, accountCurrency, rawDesc)),
+		); err != nil {
+			return false, err
+		}
+	}
+
 	return false, nil
+}
+
+func onlineAccountHasMultipleCards(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID uuid.UUID,
+	incomingCardMask *string,
+) (bool, error) {
+	var activeCardCount int
+	if err := tx.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM public.cards
+		WHERE family_id = $1 AND account_id = $2 AND status <> 'CLOSED'
+	`, familyID, accountID).Scan(&activeCardCount); err != nil {
+		return false, fmt.Errorf("failed to count active cards for account %s: %w", accountID, err)
+	}
+	if activeCardCount >= 2 {
+		return true, nil
+	}
+
+	masks := make(map[string]struct{})
+	if m4 := domain.NormalizeCardMaskLast4(incomingCardMask); m4 != "" {
+		masks[m4] = struct{}{}
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT mask4 FROM (
+			SELECT RIGHT(REGEXP_REPLACE(masked_pan, '[^0-9]', '', 'g'), 4) AS mask4
+			FROM public.cards
+			WHERE family_id = $1 AND account_id = $2 AND status <> 'CLOSED'
+			UNION
+			SELECT RIGHT(REGEXP_REPLACE(COALESCE(bt.card_mask, c.masked_pan), '[^0-9]', '', 'g'), 4) AS mask4
+			FROM public.bank_transactions bt
+			LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
+			WHERE bt.family_id = $1 AND bt.account_id = $2
+			  AND COALESCE(bt.card_mask, c.masked_pan) IS NOT NULL
+		) m
+		WHERE length(mask4) = 4
+	`, familyID, accountID)
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect card masks for account %s: %w", accountID, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var mask4 string
+		if err := rows.Scan(&mask4); err != nil {
+			return false, fmt.Errorf("failed to scan account card mask: %w", err)
+		}
+		if mask4 != "" {
+			masks[mask4] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("error iterating account card masks: %w", err)
+	}
+	return len(masks) >= 2, nil
 }
 
 func countRemainingCompatibleOnline(
