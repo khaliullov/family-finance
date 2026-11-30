@@ -43,20 +43,22 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 
 	// 1. Load connection and atomically transition to "validating"
 	var conn BankConnectionEntity
+	var claimedFence int64
 	err := database.WithFamilyTx(ctx, v.pool, familyID, func(tx pgx.Tx) error {
 		var lastSync, lastAuth, lastVal *time.Time
-		var lastValStatus, errMsg, credHash *string
+		var lastValStatus, errMsg, credHash, activeOpType *string
 		var lastValReportID *uuid.UUID
 		var activeSyncToken *uuid.UUID
 		var syncLockedUntil *time.Time
+		var dbNow time.Time
 		var sessionVer int
 
 		err := tx.QueryRow(ctx, `
 			SELECT id, family_id, authorized_by_user_id, provider, name, status,
 			       encrypted_credentials, sync_cursor, last_synced_at, last_authenticated_at,
 			       last_validated_at, last_validation_status, last_validation_report_id,
-			       session_version, credential_hash, active_sync_token, sync_locked_until,
-			       error_message, created_at, updated_at
+			       session_version, credential_hash, active_sync_token, active_operation_type, sync_locked_until,
+			       error_message, created_at, updated_at, NOW()
 			FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
 			FOR UPDATE
@@ -64,8 +66,8 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			&conn.ID, &conn.FamilyID, &conn.AuthorizedByUserID, &conn.Provider, &conn.Name, &conn.Status,
 			&conn.EncryptedCredentials, &conn.SyncCursor, &lastSync, &lastAuth,
 			&lastVal, &lastValStatus, &lastValReportID,
-			&sessionVer, &credHash, &activeSyncToken, &syncLockedUntil,
-			&errMsg, &conn.CreatedAt, &conn.UpdatedAt,
+			&sessionVer, &credHash, &activeSyncToken, &activeOpType, &syncLockedUntil,
+			&errMsg, &conn.CreatedAt, &conn.UpdatedAt, &dbNow,
 		)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -83,17 +85,12 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 		conn.CredentialHash = credHash
 		conn.ErrorMessage = errMsg
 
-		// Mutual exclusion: fail closed if an active operation is locking the connection
-		if activeSyncToken != nil && syncLockedUntil != nil && syncLockedUntil.After(time.Now()) {
-			return fmt.Errorf("validation rejected: active operation is currently locking connection %s", connectionID)
-		}
-
-		if err := CanValidateConnection(conn.Status); err != nil {
+		if err := CanValidateConnectionWithLease(conn.Status, activeOpType, activeSyncToken, syncLockedUntil, dbNow); err != nil {
 			return err
 		}
 
-		// Atomically claim validation ownership
-		tag, err := tx.Exec(ctx, `
+		// Atomically claim validation ownership (reclaiming expired validation leases if stale)
+		err = tx.QueryRow(ctx, `
 			UPDATE public.bank_connections
 			SET status = $1,
 			    active_sync_token = $2,
@@ -102,13 +99,14 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			    fencing_token = fencing_token + 1,
 			    updated_at = NOW()
 			WHERE family_id = $3 AND id = $4
-			  AND (active_sync_token IS NULL OR sync_locked_until IS NULL OR sync_locked_until < NOW())
-		`, ConnectionStateValidating, runID, familyID, connectionID)
+			  AND (active_sync_token IS NULL OR sync_locked_until IS NULL OR sync_locked_until <= NOW())
+			RETURNING fencing_token
+		`, ConnectionStateValidating, runID, familyID, connectionID).Scan(&claimedFence)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("validation rejected: active operation is currently locking connection %s", connectionID)
+			}
 			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("validation rejected: active operation is currently locking connection %s", connectionID)
 		}
 		return nil
 	})
@@ -178,7 +176,7 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			Retryable:      false,
 			ReauthRequired: false,
 		})
-		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+		if err := v.finalizeReport(ctx, familyID, connectionID, claimedFence, report, startTime); err != nil {
 			return report, err
 		}
 		return report, nil
@@ -197,7 +195,7 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 			Retryable:      false,
 			ReauthRequired: true,
 		})
-		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+		if err := v.finalizeReport(ctx, familyID, connectionID, claimedFence, report, startTime); err != nil {
 			return report, err
 		}
 		return report, nil
@@ -229,7 +227,7 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 				ReauthRequired: false,
 			})
 		}
-		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+		if err := v.finalizeReport(ctx, familyID, connectionID, claimedFence, report, startTime); err != nil {
 			return report, err
 		}
 		return report, nil
@@ -262,7 +260,7 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 				Retryable: true,
 			})
 		}
-		if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+		if err := v.finalizeReport(ctx, familyID, connectionID, claimedFence, report, startTime); err != nil {
 			return report, err
 		}
 		return report, nil
@@ -649,14 +647,16 @@ func (v *Validator) ValidateConnection(ctx context.Context, familyID, connection
 	}
 
 	// 10. Persist Report & Update Connection State
-	if err := v.finalizeReport(ctx, familyID, connectionID, report, startTime); err != nil {
+	if err := v.finalizeReport(ctx, familyID, connectionID, claimedFence, report, startTime); err != nil {
 		return report, err
 	}
 	return report, nil
 }
 
+var errValidationCASRejected = errors.New("validation CAS rejected: connection ownership or session changed concurrently")
+
 // finalizeReport persists the validation report and commits connection status under tenant isolation.
-func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID uuid.UUID, report *ValidationReport, startTime time.Time) error {
+func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID uuid.UUID, claimedFence int64, report *ValidationReport, startTime time.Time) error {
 	finishedTime := time.Now().UTC()
 	report.FinishedAt = finishedTime
 	report.DurationMs = finishedTime.Sub(startTime).Milliseconds()
@@ -666,7 +666,9 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 
 	reportJSON, err := json.Marshal(report)
 	if err != nil {
-		return fmt.Errorf("failed to marshal validation report: %w", err)
+		err = fmt.Errorf("failed to marshal validation report: %w", err)
+		v.releaseFailedValidationLock(ctx, familyID, connectionID, report.ID, claimedFence, err)
+		return err
 	}
 
 	var newConnStatus string
@@ -684,7 +686,7 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 		errSummary = &msg
 	}
 
-	return database.WithFamilyTx(ctx, v.pool, familyID, func(tx pgx.Tx) error {
+	err = database.WithFamilyTx(ctx, v.pool, familyID, func(tx pgx.Tx) error {
 		// 1. Insert validation report into bank_validation_reports
 		_, err := tx.Exec(ctx, `
 			INSERT INTO public.bank_validation_reports (
@@ -700,7 +702,7 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 		}
 
 		// 2. Update bank_connections with validation summary atomically
-		// Fail-closed against concurrent session replacement or reconnect by checking ownership, session_version and status
+		// Fail-closed against concurrent session replacement, expired takeover, or reconnect
 		tag, err := tx.Exec(ctx, `
 			UPDATE public.bank_connections
 			SET status = $1,
@@ -715,15 +717,16 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 			WHERE family_id = $6 AND id = $7
 			  AND active_sync_token = $8
 			  AND active_operation_type = 'validation'
-			  AND session_version = $9
+			  AND fencing_token = $9
+			  AND session_version = $10
 			  AND status = 'validating'
 		`, newConnStatus, finishedTime, string(report.OverallResult), report.ID, errSummary,
-			familyID, connectionID, report.ID, report.SessionVersion)
+			familyID, connectionID, report.ID, claimedFence, report.SessionVersion)
 		if err != nil {
 			return fmt.Errorf("failed to persist bank_connections validation summary: %w", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("validation CAS rejected: connection ownership or session changed concurrently")
+			return errValidationCASRejected
 		}
 
 		if newConnStatus == ConnectionStateValidationFailed {
@@ -738,6 +741,31 @@ func (v *Validator) finalizeReport(ctx context.Context, familyID, connectionID u
 			}
 		}
 		return nil
+	})
+	if err != nil && !errors.Is(err, errValidationCASRejected) {
+		v.releaseFailedValidationLock(ctx, familyID, connectionID, report.ID, claimedFence, err)
+	}
+	return err
+}
+
+func (v *Validator) releaseFailedValidationLock(ctx context.Context, familyID, connectionID, runID uuid.UUID, claimedFence int64, cause error) {
+	_ = database.WithFamilyTx(ctx, v.pool, familyID, func(relTx pgx.Tx) error {
+		errMsg := cause.Error()
+		_, relErr := relTx.Exec(ctx, `
+			UPDATE public.bank_connections
+			SET status = $1,
+			    active_sync_token = NULL,
+			    active_operation_type = NULL,
+			    sync_locked_until = NULL,
+			    error_message = $2,
+			    updated_at = NOW()
+			WHERE family_id = $3 AND id = $4
+			  AND active_sync_token = $5
+			  AND active_operation_type = 'validation'
+			  AND fencing_token = $6
+			  AND status = 'validating'
+		`, ConnectionStateValidationFailed, errMsg, familyID, connectionID, runID, claimedFence)
+		return relErr
 	})
 }
 

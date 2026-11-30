@@ -109,12 +109,17 @@ func ComputeCrossSourceFingerprint(
 }
 
 // ComputeCrossSourceCandidateFingerprints returns the deduplicated set of
-// cross-source SHA-256 fingerprints across second-truncated/exact timestamps,
-// clearing vs operation times, and CSV `" - "` comment-stripped descriptions.
+// cross-source SHA-256 fingerprints across second-truncated and exact operation
+// timestamps plus CSV `" - "` comment-stripped descriptions.
+//
+// SettledTime is intentionally NOT used as an independent alias key (ADV-71-001):
+// bank batch clearing timestamps frequently normalize multiple distinct same-day
+// purchases onto midnight (00:00:00Z), which would falsely collapse independent
+// transactions under settledTime-keyed hashes.
 func ComputeCrossSourceCandidateFingerprints(
 	accountID uuid.UUID,
 	bookingStatus string,
-	settledTime *time.Time,
+	_ *time.Time,
 	txTime time.Time,
 	accountAmountMinor int64,
 	accountCurrency string,
@@ -125,32 +130,19 @@ func ComputeCrossSourceCandidateFingerprints(
 		descCandidates = []string{""}
 	}
 
-	type timePair struct {
-		settled *time.Time
-		tx      time.Time
-	}
-
 	txExact := txTime.UTC()
 	txTrunc := txExact.Truncate(time.Second)
 
-	pairs := []timePair{
-		{settled: nil, tx: txExact},
-		{settled: nil, tx: txTrunc},
-	}
-	if settledTime != nil && !settledTime.IsZero() {
-		stExact := settledTime.UTC()
-		stTrunc := stExact.Truncate(time.Second)
-		pairs = append(pairs,
-			timePair{settled: &stExact, tx: txExact},
-			timePair{settled: &stTrunc, tx: txTrunc},
-		)
+	times := []time.Time{txExact}
+	if !txTrunc.Equal(txExact) {
+		times = append(times, txTrunc)
 	}
 
-	seen := make(map[string]struct{}, len(pairs)*len(descCandidates))
-	out := make([]string, 0, len(pairs)*len(descCandidates))
-	for _, p := range pairs {
+	seen := make(map[string]struct{}, len(times)*len(descCandidates))
+	out := make([]string, 0, len(times)*len(descCandidates))
+	for _, t := range times {
 		for _, desc := range descCandidates {
-			fp := ComputeCrossSourceFingerprint(accountID, bookingStatus, p.settled, p.tx, accountAmountMinor, accountCurrency, desc)
+			fp := ComputeCrossSourceFingerprint(accountID, bookingStatus, nil, t, accountAmountMinor, accountCurrency, desc)
 			if _, exists := seen[fp]; !exists {
 				seen[fp] = struct{}{}
 				out = append(out, fp)
@@ -163,6 +155,10 @@ func ComputeCrossSourceCandidateFingerprints(
 // ClassifyBankEntryAccounting maps canonical bank booking status, operation type,
 // and signed account amount into accounting_entries.classification consistently
 // across CSV statement promotion and online connector ingestion.
+// Note (ADV-71-006): schema migration 000001 constrains bank_transactions.operation_type to
+// ('purchase', 'refund', 'transfer_out', 'transfer_in', 'atm_cash', 'fee', 'card_check') with
+// no separate 'income'/'salary' value, so non-refund bank credits classified as transfer_in
+// map conservatively to accounting_entries.classification = 'transfer' across both CSV and Online.
 func ClassifyBankEntryAccounting(bookingStatus, operationType string, accountAmountMinor int64) string {
 	if strings.ToLower(strings.TrimSpace(bookingStatus)) == string(StatusCancelled) {
 		return "excluded"

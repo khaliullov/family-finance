@@ -139,8 +139,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m.Version() failed: %v", err)
 	}
-	if version != 30 || dirty {
-		t.Fatalf("expected version 30 (clean), got version=%d dirty=%v", version, dirty)
+	if version != 31 || dirty {
+		t.Fatalf("expected version 31 (clean), got version=%d dirty=%v", version, dirty)
 	}
 
 	pool, err := pgxpool.New(ctx, getPGConnString())
@@ -236,8 +236,8 @@ func TestMigrations_Up_Down_Up(t *testing.T) {
 	}
 
 	version, dirty, err = m.Version()
-	if err != nil || version != 30 || dirty {
-		t.Fatalf("expected version 30 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
+	if err != nil || version != 31 || dirty {
+		t.Fatalf("expected version 31 clean after 2nd Up, got version=%d dirty=%v, err=%v", version, dirty, err)
 	}
 
 	err = pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'user_sessions'").Scan(&tableCount)
@@ -5110,7 +5110,7 @@ func TestMigration000028_Stage43IdempotencyAndCategoryArchive(t *testing.T) {
 		t.Fatalf("downgrade 28->27 integrity check failed: cats=%d ent=%d rule=%d idempTbl=%d", catCount, entCount, ruleCount, idempTblCount)
 	}
 
-	// 5. Re-upgrade 27 -> 28 -> 29 and verify clean final state + validators
+	// 5. Re-upgrade 27 -> 28 -> 31 and verify clean final state + validators
 	if err := m.Migrate(28); err != nil {
 		t.Fatalf("re-upgrade 27->28 failed: %v", err)
 	}
@@ -5118,14 +5118,14 @@ func TestMigration000028_Stage43IdempotencyAndCategoryArchive(t *testing.T) {
 	if err != nil || ver != 28 || dirty {
 		t.Fatalf("expected clean version 28 after cycle, got ver=%d dirty=%v err=%v", ver, dirty, err)
 	}
-	if err := m.Migrate(29); err != nil && err != migrate.ErrNoChange {
-		t.Fatalf("upgrade 28->29 failed: %v", err)
+	if err := m.Migrate(31); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("upgrade 28->31 failed: %v", err)
 	}
 	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
-		t.Fatalf("ValidatePoolSecurity failed after 27->28->29 upgrade: %v", err)
+		t.Fatalf("ValidatePoolSecurity failed after 27->28->31 upgrade: %v", err)
 	}
 	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed after 27->28->29 upgrade: %v", err)
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 27->28->31 upgrade: %v", err)
 	}
 }
 
@@ -5242,15 +5242,15 @@ func TestMigration000029_Stage43P2Remediation(t *testing.T) {
 		_, _ = adminPool.Exec(ctx, `DELETE FROM public.users WHERE id IN ($1, $2)`, usrA, usrB)
 	}()
 
-	// 1. Upgrade 28 -> 29 and verify startup security validators pass
+	// 1. Upgrade 28 -> 29 and verify app startup validator passes while worker fails closed before v31
 	if err := m.Migrate(29); err != nil {
 		t.Fatalf("upgrade 28->29 failed: %v", err)
 	}
 	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
 		t.Fatalf("ValidatePoolSecurity failed on v29: %v", err)
 	}
-	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed on v29: %v", err)
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed on v29 (missing v31 schema status accessor)")
 	}
 
 	// 2. Verify bank_transaction_split_baselines security, RLS, grants, triggers, and FK SET NULL semantics
@@ -5484,8 +5484,11 @@ func TestMigration000029_Stage43P2Remediation(t *testing.T) {
 	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
 		t.Fatalf("ValidatePoolSecurity failed after 28->29 re-upgrade: %v", err)
 	}
+	if err := m.Migrate(31); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("upgrade 29->31 failed: %v", err)
+	}
 	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed after 28->29 re-upgrade: %v", err)
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 28->29->31 re-upgrade: %v", err)
 	}
 }
 
@@ -5532,8 +5535,8 @@ func TestMigration000030_Stage71WorkerValidationGrants(t *testing.T) {
 	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
 		t.Fatalf("ValidatePoolSecurity failed on v30: %v", err)
 	}
-	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed on v30: %v", err)
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed on v30 (missing v31 schema status accessor)")
 	}
 
 	// Verify exact column-level UPDATE privileges on public.bank_connections for family_worker
@@ -5687,7 +5690,162 @@ func TestMigration000030_Stage71WorkerValidationGrants(t *testing.T) {
 	if err := m.Migrate(30); err != nil {
 		t.Fatalf("re-upgrade 29->30 failed: %v", err)
 	}
+	if err := m.Migrate(31); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("upgrade 30->31 failed: %v", err)
+	}
 	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
-		t.Fatalf("ValidateWorkerPoolSecurity failed after 29->30 re-upgrade: %v", err)
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 29->30->31 upgrade: %v", err)
+	}
+}
+
+func TestMigration000031_Stage71R1WorkerVersionValidation(t *testing.T) {
+	ctx := context.Background()
+	dbURL := getTestDatabaseURL()
+
+	migrationsDir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("failed to resolve migrations dir: %v", err)
+	}
+
+	m, err := migrate.New("file://"+migrationsDir, dbURL)
+	if err != nil {
+		t.Fatalf("migrate.New failed: %v", err)
+	}
+	defer m.Close()
+
+	if err := m.Migrate(30); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("Migrate(30) failed: %v", err)
+	}
+
+	adminPool, err := pgxpool.New(ctx, getPGConnString())
+	if err != nil {
+		t.Fatalf("admin pool failed: %v", err)
+	}
+	defer adminPool.Close()
+
+	appPool, err := pgxpool.New(ctx, getAppConnString())
+	if err != nil {
+		t.Fatalf("app pool failed: %v", err)
+	}
+	defer appPool.Close()
+
+	workerPool, err := pgxpool.New(ctx, getWorkerConnString())
+	if err != nil {
+		t.Fatalf("worker pool failed: %v", err)
+	}
+	defer workerPool.Close()
+
+	// Pre-v31 must fail closed rather than silently skipping v30 checks
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed on v30 before migration 000031")
+	}
+
+	// Upgrade 30 -> 31
+	if err := m.Migrate(31); err != nil {
+		t.Fatalf("upgrade 30->31 failed: %v", err)
+	}
+	if err := ValidatePoolSecurity(ctx, appPool); err != nil {
+		t.Fatalf("ValidatePoolSecurity failed on v31: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed on v31: %v", err)
+	}
+
+	// Verify family_worker still has zero SELECT privilege on public.schema_migrations
+	var workerSelectSM bool
+	if err := adminPool.QueryRow(ctx, `SELECT has_table_privilege('family_worker', 'public.schema_migrations', 'SELECT')`).Scan(&workerSelectSM); err != nil {
+		t.Fatalf("check schema_migrations priv failed: %v", err)
+	}
+	if workerSelectSM {
+		t.Fatalf("SECURITY VIOLATION: family_worker must NOT have direct SELECT on public.schema_migrations")
+	}
+	if _, err := workerPool.Exec(ctx, `SELECT version FROM public.schema_migrations LIMIT 1`); err == nil {
+		t.Fatalf("expected direct SELECT on public.schema_migrations by family_worker to fail with 42501")
+	}
+
+	// Verify family_worker reads version cleanly through queue_sec.get_schema_migration_status()
+	var ver int64
+	var dirty bool
+	if err := workerPool.QueryRow(ctx, `SELECT version, dirty FROM queue_sec.get_schema_migration_status()`).Scan(&ver, &dirty); err != nil {
+		t.Fatalf("worker call to queue_sec.get_schema_migration_status() failed: %v", err)
+	}
+	if ver != 31 || dirty {
+		t.Fatalf("unexpected migration status from accessor: ver=%d dirty=%v", ver, dirty)
+	}
+
+	// Negative test 1: revoking any single v30 bank_connections UPDATE column MUST fail ValidateWorkerPoolSecurity
+	for _, col := range []string{"last_validated_at", "last_validation_status", "last_validation_report_id"} {
+		if _, err := adminPool.Exec(ctx, fmt.Sprintf("REVOKE UPDATE (%s) ON public.bank_connections FROM family_worker", col)); err != nil {
+			t.Fatalf("revoke %s failed: %v", col, err)
+		}
+		err := ValidateWorkerPoolSecurity(ctx, workerPool)
+		_, grantErr := adminPool.Exec(ctx, fmt.Sprintf("GRANT UPDATE (%s) ON public.bank_connections TO family_worker", col))
+		if grantErr != nil {
+			t.Fatalf("restore %s failed: %v", col, grantErr)
+		}
+		if err == nil {
+			t.Fatalf("ADV-71-004 regression: expected ValidateWorkerPoolSecurity to fail when UPDATE(%s) is revoked", col)
+		}
+		if !strings.Contains(err.Error(), col) {
+			t.Fatalf("expected error mentioning %s, got: %v", col, err)
+		}
+	}
+
+	// Negative test 2: revoking EXECUTE on queue_sec.get_schema_migration_status() MUST fail closed
+	if _, err := adminPool.Exec(ctx, `REVOKE EXECUTE ON FUNCTION queue_sec.get_schema_migration_status() FROM family_worker`); err != nil {
+		t.Fatalf("revoke execute failed: %v", err)
+	}
+	execErr := ValidateWorkerPoolSecurity(ctx, workerPool)
+	if _, err := adminPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION queue_sec.get_schema_migration_status() TO family_worker`); err != nil {
+		t.Fatalf("restore execute failed: %v", err)
+	}
+	if execErr == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed when EXECUTE on get_schema_migration_status() is revoked")
+	}
+
+	// Negative test 3: dirty migration state MUST fail closed
+	if _, err := adminPool.Exec(ctx, `UPDATE public.schema_migrations SET dirty = TRUE WHERE version = 31`); err != nil {
+		t.Fatalf("set dirty=true failed: %v", err)
+	}
+	dirtyErr := ValidateWorkerPoolSecurity(ctx, workerPool)
+	if _, err := adminPool.Exec(ctx, `UPDATE public.schema_migrations SET dirty = FALSE WHERE version = 31`); err != nil {
+		t.Fatalf("restore dirty=false failed: %v", err)
+	}
+	if dirtyErr == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed when schema_migrations is dirty")
+	}
+
+	// Negative test 4: overly broad EXECUTE grant to family_app MUST fail closed
+	if _, err := adminPool.Exec(ctx, `GRANT EXECUTE ON FUNCTION queue_sec.get_schema_migration_status() TO family_app`); err != nil {
+		t.Fatalf("grant execute to family_app failed: %v", err)
+	}
+	appExecErr := ValidateWorkerPoolSecurity(ctx, workerPool)
+	if _, err := adminPool.Exec(ctx, `REVOKE EXECUTE ON FUNCTION queue_sec.get_schema_migration_status() FROM family_app`); err != nil {
+		t.Fatalf("revoke execute from family_app failed: %v", err)
+	}
+	if appExecErr == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed when family_app is granted EXECUTE on get_schema_migration_status()")
+	}
+
+	// Reversible downgrade 31 -> 30 -> 31
+	if err := m.Migrate(30); err != nil {
+		t.Fatalf("downgrade 31->30 failed: %v", err)
+	}
+	var fnCount int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'queue_sec' AND p.proname = 'get_schema_migration_status'
+	`).Scan(&fnCount); err != nil || fnCount != 0 {
+		t.Fatalf("expected get_schema_migration_status dropped on downgrade to v30, got count=%d err=%v", fnCount, err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err == nil {
+		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed after downgrade 31->30")
+	}
+
+	if err := m.Migrate(31); err != nil {
+		t.Fatalf("re-upgrade 30->31 failed: %v", err)
+	}
+	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {
+		t.Fatalf("ValidateWorkerPoolSecurity failed after 30->31 re-upgrade: %v", err)
 	}
 }

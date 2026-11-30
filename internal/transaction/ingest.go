@@ -168,7 +168,7 @@ func IngestBatch(
 	batchFingerprintCount := make(map[string]int)
 	claimedExistingIDs := make(map[uuid.UUID]bool)
 
-	for _, dto := range transactions {
+	for txIdx, dto := range transactions {
 		// 1. Resolve Account instrument
 		accountID, ok := accountMap[dto.AccountExternalID]
 		if !ok {
@@ -466,9 +466,9 @@ func IngestBatch(
 		fpHash := ComputeFingerprint(accountID, dto.TransactionTime, accountMinor, accountCurrency, dto.RawDescription)
 
 		crossHandled, err := resolveCrossSourceMatch(
-			ctx, tx, familyID, connectionID, accountID,
-			dto, bookingStatus, accountMinor, accountCurrency, rawDesc,
-			fpHash, extIDPtr, claimedExistingIDs, batchFingerprintCount, stats,
+			ctx, tx, familyID, connectionID, accountID, cardID, accountMap,
+			dto, bookingStatus, nominalMinor, nominalCurrency, accountMinor, accountCurrency, rawDesc,
+			fpHash, extIDPtr, claimedExistingIDs, batchFingerprintCount, transactions[txIdx:], stats,
 		)
 		if err != nil {
 			return nil, err
@@ -681,8 +681,12 @@ func resolveCrossSourceMatch(
 	familyID uuid.UUID,
 	connectionID *uuid.UUID,
 	accountID uuid.UUID,
+	cardID *uuid.UUID,
+	accountMap map[string]uuid.UUID,
 	dto connector.CanonicalBankTransaction,
 	bookingStatus domain.BookingStatus,
+	opMinor int64,
+	opCurrency string,
 	accountMinor int64,
 	accountCurrency string,
 	rawDesc string,
@@ -690,6 +694,7 @@ func resolveCrossSourceMatch(
 	extIDPtr *string,
 	claimedExistingIDs map[uuid.UUID]bool,
 	batchFingerprintCount map[string]int,
+	remainingBatch []connector.CanonicalBankTransaction,
 	stats *SyncStats,
 ) (bool, error) {
 	crossFPs := domain.ComputeCrossSourceCandidateFingerprints(
@@ -705,16 +710,14 @@ func resolveCrossSourceMatch(
 		lookupFPs = append(lookupFPs, pendingFPs...)
 	}
 
-	refTime := dto.TransactionTime.UTC()
-	if bookingStatus == domain.StatusPosted && dto.SettledTime != nil && !dto.SettledTime.IsZero() {
-		refTime = dto.SettledTime.UTC()
-	}
+	// Anchor time-window search on authoritative TransactionTime (operation timestamp), never batch SettledTime (ADV-71-001).
+	txRefTime := dto.TransactionTime.UTC()
 
 	rows, err := tx.Query(ctx, `
 		SELECT bt.id, bt.family_id, bt.account_id, bt.card_id, bt.raw_payload_id,
 		       bt.external_id, bt.external_auth_id, bt.fingerprint_hash, bt.fingerprint_sequence,
 		       bt.amount_minor, bt.currency, bt.account_amount_minor, bt.account_currency,
-		       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time,
+		       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time, bt.created_at,
 		       bt.merchant_name, bt.raw_description, bt.mcc, bt.bank_category,
 		       (
 		           bt.fingerprint_hash = ANY($6)
@@ -730,26 +733,37 @@ func resolveCrossSourceMatch(
 		FROM public.bank_transactions bt
 		WHERE bt.family_id = $1
 		  AND bt.account_id = $2
-		  AND bt.account_amount_minor = $3
 		  AND UPPER(bt.account_currency) = UPPER($4)
 		  AND (
-		      bt.fingerprint_hash = ANY($6)
-		      OR EXISTS (
-		          SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
-		          WHERE fa.family_id = bt.family_id
-		            AND fa.account_id = bt.account_id
-		            AND fa.bank_transaction_id = bt.id
-		            AND fa.fingerprint_hash = ANY($6)
-		            AND fa.alias_type IN ('initial_pending', 'initial_posted', 'settled_posted')
+		      (
+		          bt.account_amount_minor = $3
+		          AND (
+		              bt.fingerprint_hash = ANY($6)
+		              OR EXISTS (
+		                  SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa
+		                  WHERE fa.family_id = bt.family_id
+		                    AND fa.account_id = bt.account_id
+		                    AND fa.bank_transaction_id = bt.id
+		                    AND fa.fingerprint_hash = ANY($6)
+		                    AND fa.alias_type IN ('initial_pending', 'initial_posted', 'settled_posted')
+		              )
+		              OR (
+		                  bt.external_id IS NULL
+		                  AND bt.transaction_time BETWEEN ($5::TIMESTAMPTZ - INTERVAL '14 days') AND ($5::TIMESTAMPTZ + INTERVAL '48 hours')
+		              )
+		          )
 		      )
 		      OR (
-		          bt.external_id IS NULL
+		          $7 = 'posted'
+		          AND bt.booking_status = 'pending'
+		          AND bt.external_id IS NULL
+		          AND ((bt.account_amount_minor < 0 AND $3 < 0) OR (bt.account_amount_minor > 0 AND $3 > 0))
 		          AND bt.transaction_time BETWEEN ($5::TIMESTAMPTZ - INTERVAL '14 days') AND ($5::TIMESTAMPTZ + INTERVAL '48 hours')
 		      )
 		  )
 		ORDER BY bt.transaction_time ASC, bt.created_at ASC, bt.id ASC
 		FOR UPDATE OF bt
-	`, familyID, accountID, accountMinor, accountCurrency, refTime, lookupFPs)
+	`, familyID, accountID, accountMinor, accountCurrency, txRefTime, lookupFPs, string(bookingStatus))
 	if err != nil {
 		return false, fmt.Errorf("failed to query cross-source deduplication candidates: %w", err)
 	}
@@ -758,6 +772,8 @@ func resolveCrossSourceMatch(
 	type candidate struct {
 		bt            domain.BankTransaction
 		matchedByHash bool
+		txDiff        time.Duration
+		amountExact   bool
 	}
 	var allCandidates []candidate
 	for rows.Next() {
@@ -768,7 +784,7 @@ func resolveCrossSourceMatch(
 			&c.bt.ID, &c.bt.FamilyID, &c.bt.AccountID, &c.bt.CardID, &c.bt.RawPayloadID,
 			&c.bt.ExternalID, &c.bt.ExternalAuthID, &c.bt.FingerprintHash, &c.bt.FingerprintSequence,
 			&amtMinor, &cur, &accMinor, &accCur,
-			&status, &c.bt.OperationType, &c.bt.TransactionTime, &c.bt.PostedTime,
+			&status, &c.bt.OperationType, &c.bt.TransactionTime, &c.bt.PostedTime, &c.bt.CreatedAt,
 			&c.bt.MerchantName, &c.bt.RawDescription, &c.bt.MCC, &c.bt.BankCategory,
 			&c.matchedByHash,
 		); err != nil {
@@ -785,7 +801,7 @@ func resolveCrossSourceMatch(
 	rows.Close()
 
 	var exactMatches []candidate
-	var fuzzyPending []candidate
+	var settlementPending []candidate
 	for _, c := range allCandidates {
 		if claimedExistingIDs[c.bt.ID] {
 			continue
@@ -793,25 +809,65 @@ func resolveCrossSourceMatch(
 		if extIDPtr != nil && c.bt.ExternalID != nil && *c.bt.ExternalID != *extIDPtr {
 			continue
 		}
-		if !domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc) {
+		if cardID != nil && c.bt.CardID != nil && *cardID != *c.bt.CardID {
 			continue
 		}
 
-		txClose := absDuration(c.bt.TransactionTime, dto.TransactionTime) <= 2*time.Second
-		postedClose := c.bt.PostedTime != nil && dto.SettledTime != nil && !dto.SettledTime.IsZero() &&
-			absDuration(*c.bt.PostedTime, *dto.SettledTime) <= 2*time.Second
-
-		if txClose || postedClose || (c.matchedByHash && c.bt.BookingStatus == bookingStatus) {
-			exactMatches = append(exactMatches, c)
+		descMatch := domain.DescriptionsMatchCrossSource(c.bt.RawDescription, rawDesc)
+		merchantMatch := c.bt.MerchantName != nil && strings.TrimSpace(*c.bt.MerchantName) != "" &&
+			strings.TrimSpace(dto.MerchantName) != "" &&
+			domain.DescriptionsMatchCrossSource(*c.bt.MerchantName, dto.MerchantName)
+		if !descMatch && !merchantMatch {
 			continue
 		}
+
+		c.txDiff = absDuration(c.bt.TransactionTime, dto.TransactionTime)
+		txClose := c.txDiff <= 2*time.Second
+		c.amountExact = c.bt.AccountAmount.AmountMinor() == accountMinor &&
+			c.bt.Amount.AmountMinor() == opMinor &&
+			strings.EqualFold(c.bt.Amount.Currency(), opCurrency)
 
 		if c.bt.BookingStatus == domain.StatusPending && c.bt.ExternalID == nil &&
 			(bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled) {
-			delta := refTime.Sub(c.bt.TransactionTime.UTC())
-			if delta >= -48*time.Hour && delta <= 14*24*time.Hour {
-				fuzzyPending = append(fuzzyPending, c)
+			if bookingStatus == domain.StatusPosted {
+				if !domain.IsWithinLifecycleTimeWindow(c.bt.TransactionTime, dto.TransactionTime, dto.SettledTime, true) {
+					continue
+				}
+				if !domain.IsSettlementAmountWithinBounds(
+					c.bt.AccountAmount.AmountMinor(), accountMinor, c.bt.AccountAmount.Currency(), accountCurrency,
+					c.bt.Amount.AmountMinor(), opMinor, c.bt.Amount.Currency(), opCurrency,
+					c.bt.MCC, dto.MCC,
+				) {
+					continue
+				}
+				if txClose && c.amountExact {
+					exactMatches = append(exactMatches, c)
+				} else {
+					settlementPending = append(settlementPending, c)
+				}
+				continue
 			}
+
+			// Pending -> Cancelled requires exact financial identity and bounded lifecycle timing.
+			if !c.amountExact || !domain.IsWithinLifecycleTimeWindow(c.bt.TransactionTime, dto.TransactionTime, dto.SettledTime, false) {
+				continue
+			}
+			if txClose {
+				exactMatches = append(exactMatches, c)
+			} else {
+				settlementPending = append(settlementPending, c)
+			}
+			continue
+		}
+
+		// Same-status duplicate or terminal status conflict: require exact account amount and
+		// strict TransactionTime identity (<= 2s). SettledTime/PostedTime proximity or hash alone
+		// MUST NEVER collapse distinct purchases hours apart (ADV-71-001).
+		if c.bt.AccountAmount.AmountMinor() != accountMinor || !strings.EqualFold(c.bt.AccountAmount.Currency(), accountCurrency) {
+			continue
+		}
+		if txClose {
+			exactMatches = append(exactMatches, c)
 		}
 	}
 
@@ -849,7 +905,93 @@ func resolveCrossSourceMatch(
 	}
 
 	if len(exactMatches) > 0 {
-		chosen := exactMatches[0]
+		sort.SliceStable(exactMatches, func(i, j int) bool {
+			if exactMatches[i].txDiff != exactMatches[j].txDiff {
+				return exactMatches[i].txDiff < exactMatches[j].txDiff
+			}
+			sameI := exactMatches[i].bt.BookingStatus == bookingStatus
+			sameJ := exactMatches[j].bt.BookingStatus == bookingStatus
+			if sameI != sameJ {
+				return sameI
+			}
+			if exactMatches[i].amountExact != exactMatches[j].amountExact {
+				return exactMatches[i].amountExact
+			}
+			if !exactMatches[i].bt.CreatedAt.Equal(exactMatches[j].bt.CreatedAt) {
+				return exactMatches[i].bt.CreatedAt.Before(exactMatches[j].bt.CreatedAt)
+			}
+			return exactMatches[i].bt.ID.String() < exactMatches[j].bt.ID.String()
+		})
+
+		bestDiff := exactMatches[0].txDiff
+		var bestTier []candidate
+		for _, c := range exactMatches {
+			if c.txDiff == bestDiff {
+				bestTier = append(bestTier, c)
+			}
+		}
+
+		// Prefer unique same-status duplicate over mixing pending holds when tied on txDiff.
+		if len(bestTier) > 1 {
+			var sameStatusTier, pendingTier []candidate
+			for _, c := range bestTier {
+				if c.bt.BookingStatus == bookingStatus {
+					sameStatusTier = append(sameStatusTier, c)
+				} else if c.bt.BookingStatus == domain.StatusPending {
+					pendingTier = append(pendingTier, c)
+				}
+			}
+
+			if len(sameStatusTier) == 1 && len(pendingTier) == 0 {
+				bestTier = sameStatusTier
+			} else if len(pendingTier) > 0 && (bookingStatus == domain.StatusPosted || bookingStatus == domain.StatusCancelled) && len(sameStatusTier) == 0 {
+				// Tied pending holds MUST fail closed into reconciliation_discrepancies (ADV-71-003).
+				if err := recordDiscrepancy(
+					pendingTier[0].bt.ID,
+					"cross_source_identity",
+					SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", len(pendingTier))),
+					SanitizeDiscrepancyValue(rawDesc),
+				); err != nil {
+					return false, err
+				}
+				stats.TransactionsSkipped++
+				return true, nil
+			} else {
+				// Multiple exact candidates tied on timestamp: require strict homogeneous metadata + batch cardinality parity.
+				homogeneous := len(sameStatusTier) == len(bestTier)
+				first := bestTier[0].bt
+				firstDesc := domain.CanonicalizeDescription(first.RawDescription)
+				for _, c := range bestTier[1:] {
+					if domain.CanonicalizeDescription(c.bt.RawDescription) != firstDesc ||
+						c.bt.OperationType != first.OperationType ||
+						!optIntEqual(c.bt.MCC, first.MCC) ||
+						!optUUIDEqual(c.bt.CardID, first.CardID) ||
+						!optStrEqual(c.bt.MerchantName, first.MerchantName) ||
+						optStrConflict(c.bt.ExternalID, first.ExternalID) {
+						homogeneous = false
+						break
+					}
+				}
+				remainingCompatible := countRemainingCompatibleOnline(
+					remainingBatch, accountMap, accountID, bookingStatus,
+					accountMinor, accountCurrency, dto.TransactionTime, rawDesc, first.ExternalID,
+				)
+				if !homogeneous || remainingCompatible < len(bestTier) {
+					if err := recordDiscrepancy(
+						bestTier[0].bt.ID,
+						"cross_source_identity",
+						SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_exact_candidates:%d", len(bestTier))),
+						SanitizeDiscrepancyValue(rawDesc),
+					); err != nil {
+						return false, err
+					}
+					stats.TransactionsSkipped++
+					return true, nil
+				}
+			}
+		}
+
+		chosen := bestTier[0]
 		claimedExistingIDs[chosen.bt.ID] = true
 
 		if chosen.bt.IsTerminal() && chosen.bt.BookingStatus != bookingStatus {
@@ -909,8 +1051,8 @@ func resolveCrossSourceMatch(
 		return true, nil
 	}
 
-	if len(fuzzyPending) == 1 {
-		chosen := fuzzyPending[0]
+	if len(settlementPending) == 1 {
+		chosen := settlementPending[0]
 		claimedExistingIDs[chosen.bt.ID] = true
 
 		if bookingStatus == domain.StatusPosted {
@@ -920,7 +1062,7 @@ func resolveCrossSourceMatch(
 			}
 			settledAmount := domain.MustNewMoney(accountMinor, accountCurrency)
 			if err := TransitionPendingToPosted(ctx, tx, familyID, chosen.bt, settledTime, settledAmount, extIDPtr); err != nil {
-				return false, fmt.Errorf("failed to settle fuzzy cross-source pending transaction %s: %w", chosen.bt.ID, err)
+				return false, fmt.Errorf("failed to settle cross-source pending transaction %s: %w", chosen.bt.ID, err)
 			}
 			if err := registerTxFingerprintAliases(ctx, tx, familyID, accountID, chosen.bt.ID, "settled_posted", append([]string{fpHash}, crossFPs...)); err != nil {
 				return false, err
@@ -931,17 +1073,17 @@ func resolveCrossSourceMatch(
 
 		if bookingStatus == domain.StatusCancelled {
 			if err := TransitionPendingToCancelled(ctx, tx, familyID, chosen.bt); err != nil {
-				return false, fmt.Errorf("failed to cancel fuzzy cross-source pending transaction %s: %w", chosen.bt.ID, err)
+				return false, fmt.Errorf("failed to cancel cross-source pending transaction %s: %w", chosen.bt.ID, err)
 			}
 			stats.TransactionsUpdated++
 			return true, nil
 		}
-	} else if len(fuzzyPending) > 1 {
+	} else if len(settlementPending) > 1 {
 		// Fail closed on ambiguous CSV holds rather than silently merging or double-counting
 		if err := recordDiscrepancy(
-			fuzzyPending[0].bt.ID,
+			settlementPending[0].bt.ID,
 			"cross_source_identity",
-			SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", len(fuzzyPending))),
+			SanitizeDiscrepancyValue(fmt.Sprintf("ambiguous_pending_candidates:%d", len(settlementPending))),
 			SanitizeDiscrepancyValue(rawDesc),
 		); err != nil {
 			return false, err
@@ -951,6 +1093,103 @@ func resolveCrossSourceMatch(
 	}
 
 	return false, nil
+}
+
+func countRemainingCompatibleOnline(
+	remainingBatch []connector.CanonicalBankTransaction,
+	accountMap map[string]uuid.UUID,
+	accountID uuid.UUID,
+	targetStatus domain.BookingStatus,
+	accountMinor int64,
+	accountCurrency string,
+	txTime time.Time,
+	rawDesc string,
+	existingExtID *string,
+) int {
+	count := 0
+	for _, rem := range remainingBatch {
+		remAccID, ok := accountMap[rem.AccountExternalID]
+		if !ok || remAccID != accountID {
+			continue
+		}
+		remStatus := domain.BookingStatus(strings.ToLower(strings.TrimSpace(rem.BookingStatus)))
+		if !remStatus.IsValid() {
+			remStatus = domain.StatusPosted
+		}
+		if remStatus != targetStatus {
+			continue
+		}
+		remOpType := strings.TrimSpace(rem.OperationType)
+		if remOpType == "" {
+			remOpType = "purchase"
+		}
+		remMinor, err := NormalizeSignedAmount(remOpType, rem.AccountAmount.MinorUnits)
+		if err != nil || remMinor != accountMinor {
+			continue
+		}
+		remCur := strings.ToUpper(strings.TrimSpace(rem.AccountAmount.Currency))
+		if remCur == "" {
+			remCur = strings.ToUpper(strings.TrimSpace(rem.Amount.Currency))
+		}
+		if !strings.EqualFold(remCur, accountCurrency) {
+			continue
+		}
+		if absDuration(rem.TransactionTime, txTime) > 2*time.Second {
+			continue
+		}
+		remDesc := strings.TrimSpace(rem.RawDescription)
+		if remDesc == "" {
+			remDesc = "UNSPECIFIED"
+		}
+		if !domain.DescriptionsMatchCrossSource(remDesc, rawDesc) {
+			continue
+		}
+		if existingExtID != nil && strings.TrimSpace(rem.ExternalID) != "" && strings.TrimSpace(rem.ExternalID) != strings.TrimSpace(*existingExtID) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func optIntEqual(a, b *int) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func optUUIDEqual(a, b *uuid.UUID) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func optStrEqual(a, b *string) bool {
+	sa, sb := "", ""
+	if a != nil {
+		sa = strings.TrimSpace(*a)
+	}
+	if b != nil {
+		sb = strings.TrimSpace(*b)
+	}
+	return strings.EqualFold(sa, sb)
+}
+
+func optStrConflict(a, b *string) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa := strings.TrimSpace(*a)
+	sb := strings.TrimSpace(*b)
+	return sa != "" && sb != "" && sa != sb
 }
 
 // ComputeDiscrepancyIdempotencyHash computes an unambiguous, collision-free SHA-256 hash

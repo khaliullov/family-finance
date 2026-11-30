@@ -3,6 +3,9 @@ package transaction
 import (
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 // Bank connection state constants representing the user-facing lifecycle.
@@ -165,4 +168,21 @@ func CanValidateConnection(status string) error {
 	default:
 		return fmt.Errorf("validation rejected: connection status %q does not allow validation", status)
 	}
+}
+
+// CanValidateConnectionWithLease validates whether validation may begin or reclaim a
+// connection given its current status and active operation lock lease (ADV-71-005).
+// Active unexpired leases always fail closed. A connection stuck in `validating` whose
+// validation lease has expired is safely reclaimable without manual SQL intervention.
+func CanValidateConnectionWithLease(status string, activeOpType *string, activeSyncToken *uuid.UUID, syncLockedUntil *time.Time, now time.Time) error {
+	if activeSyncToken != nil && syncLockedUntil != nil && syncLockedUntil.After(now) {
+		return fmt.Errorf("validation rejected: active operation is currently locking connection until %s", syncLockedUntil.UTC().Format(time.RFC3339))
+	}
+	if status == ConnectionStateValidating {
+		if activeOpType != nil && *activeOpType != "" && *activeOpType != "validation" {
+			return fmt.Errorf("validation rejected: connection in %q state is bound to non-validation operation %q", status, *activeOpType)
+		}
+		return nil
+	}
+	return CanValidateConnection(status)
 }

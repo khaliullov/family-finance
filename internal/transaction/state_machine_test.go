@@ -3,6 +3,9 @@ package transaction
 import (
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestStateTransitions_ValidAndInvalid(t *testing.T) {
@@ -87,5 +90,39 @@ func TestCanValidateConnection(t *testing.T) {
 	}
 	if err := CanValidateConnection(ConnectionStateValidationFailed); err != nil {
 		t.Errorf("expected nil for validation_failed (retry), got %v", err)
+	}
+}
+
+func TestCanValidateConnectionWithLease(t *testing.T) {
+	now := time.Now().UTC()
+	tok := uuid.New()
+	opVal := "validation"
+	opSync := "sync"
+	future := now.Add(2 * time.Minute)
+	past := now.Add(-2 * time.Minute)
+
+	// Active validation lease must be rejected
+	if err := CanValidateConnectionWithLease(ConnectionStateValidating, &opVal, &tok, &future, now); err == nil {
+		t.Errorf("expected active validating lease to be rejected")
+	}
+
+	// Expired validation lease must be recoverable
+	if err := CanValidateConnectionWithLease(ConnectionStateValidating, &opVal, &tok, &past, now); err != nil {
+		t.Errorf("expected expired validating lease to be recoverable, got: %v", err)
+	}
+
+	// Null lock fields with validating state (crashed partial state) must be recoverable
+	if err := CanValidateConnectionWithLease(ConnectionStateValidating, &opVal, nil, nil, now); err != nil {
+		t.Errorf("expected unlocked validating state to be recoverable, got: %v", err)
+	}
+
+	// Boundary (sync_locked_until == now) must be recoverable
+	if err := CanValidateConnectionWithLease(ConnectionStateValidating, &opVal, &tok, &now, now); err != nil {
+		t.Errorf("expected expired boundary validating lease to be recoverable, got: %v", err)
+	}
+
+	// Non-validation active operation type must still reject
+	if err := CanValidateConnectionWithLease(ConnectionStateValidating, &opSync, &tok, &past, now); err == nil {
+		t.Errorf("expected non-validation op in validating state to be rejected")
 	}
 }

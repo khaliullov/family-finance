@@ -1023,28 +1023,24 @@ func TestValidateWorkerPoolSecurity_FailsWhenPrivilegeMissing(t *testing.T) {
 		t.Fatalf("expected initial worker pool validation to pass, got: %v", err)
 	}
 
-	// 2. Revoke a required column privilege: UPDATE(sync_version) on bank_connections
-	_, err = pgPool.Exec(ctx, "REVOKE UPDATE (sync_version) ON public.bank_connections FROM family_worker")
-	if err != nil {
-		t.Fatalf("revoke failed: %v", err)
-	}
-	defer func() {
-		_, _ = pgPool.Exec(ctx, "GRANT UPDATE (sync_version) ON public.bank_connections TO family_worker")
-	}()
+	// 2. Revoke required column privileges individually: sync_version & Stage 7.1 validation columns
+	for _, col := range []string{"sync_version", "last_validated_at", "last_validation_status", "last_validation_report_id"} {
+		_, err = pgPool.Exec(ctx, fmt.Sprintf("REVOKE UPDATE (%s) ON public.bank_connections FROM family_worker", col))
+		if err != nil {
+			t.Fatalf("revoke %s failed: %v", col, err)
+		}
 
-	// 3. Validation must fail closed
-	err = ValidateWorkerPoolSecurity(ctx, workerPool)
-	if err == nil {
-		t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed when UPDATE(sync_version) is missing, but it succeeded")
-	}
-	if !strings.Contains(err.Error(), "sync_version") {
-		t.Errorf("expected error to mention sync_version, got: %v", err)
-	}
-
-	// 4. Restore privilege and verify validation passes again
-	_, err = pgPool.Exec(ctx, "GRANT UPDATE (sync_version) ON public.bank_connections TO family_worker")
-	if err != nil {
-		t.Fatalf("re-grant failed: %v", err)
+		err = ValidateWorkerPoolSecurity(ctx, workerPool)
+		_, grantErr := pgPool.Exec(ctx, fmt.Sprintf("GRANT UPDATE (%s) ON public.bank_connections TO family_worker", col))
+		if grantErr != nil {
+			t.Fatalf("re-grant %s failed: %v", col, grantErr)
+		}
+		if err == nil {
+			t.Fatalf("expected ValidateWorkerPoolSecurity to fail closed when UPDATE(%s) is missing, but it succeeded", col)
+		}
+		if !strings.Contains(err.Error(), col) {
+			t.Errorf("expected error to mention %s, got: %v", col, err)
+		}
 	}
 
 	if err := ValidateWorkerPoolSecurity(ctx, workerPool); err != nil {

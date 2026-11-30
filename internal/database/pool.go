@@ -456,13 +456,58 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 
-	requiredBankConnectionColumns := []string{"sync_cursor", "sync_version", "active_sync_token", "sync_locked_until", "status", "error_message", "last_synced_at", "updated_at"}
-	var schemaVersion int
+	var canCheckSchemaStatus bool
+	err = pool.QueryRow(ctx, "SELECT has_function_privilege(CURRENT_USER, 'queue_sec.get_schema_migration_status()', 'EXECUTE')").Scan(&canCheckSchemaStatus)
+	if err != nil || !canCheckSchemaStatus {
+		return fmt.Errorf("worker role %q missing EXECUTE on queue_sec.get_schema_migration_status() (apply migration 000031+)", rolName)
+	}
+
+	var statusFnSecDef, statusFnOwnerSuper, statusFnAppExec, statusFnPublicExec bool
+	var statusFnConfig []string
+	err = pool.QueryRow(ctx, `
+		SELECT p.prosecdef, r.rolsuper, COALESCE(p.proconfig, ARRAY[]::text[]),
+		       has_function_privilege('family_app', p.oid, 'EXECUTE'),
+		       has_function_privilege('public', p.oid, 'EXECUTE')
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		JOIN pg_roles r ON r.oid = p.proowner
+		WHERE n.nspname = 'queue_sec'
+		  AND p.proname = 'get_schema_migration_status'
+		  AND p.pronargs = 0
+	`).Scan(&statusFnSecDef, &statusFnOwnerSuper, &statusFnConfig, &statusFnAppExec, &statusFnPublicExec)
+	if err != nil {
+		return fmt.Errorf("worker pool failed to verify queue_sec.get_schema_migration_status security metadata: %w", err)
+	}
+	if !statusFnSecDef || statusFnOwnerSuper || statusFnAppExec || statusFnPublicExec {
+		return fmt.Errorf("SECURITY VIOLATION: queue_sec.get_schema_migration_status unsafe posture (secdef=%v super=%v appExec=%v publicExec=%v)",
+			statusFnSecDef, statusFnOwnerSuper, statusFnAppExec, statusFnPublicExec)
+	}
+	hasPinnedSearchPath := false
+	for _, cfg := range statusFnConfig {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg)), "search_path=") {
+			hasPinnedSearchPath = true
+			break
+		}
+	}
+	if !hasPinnedSearchPath {
+		return fmt.Errorf("SECURITY VIOLATION: queue_sec.get_schema_migration_status must pin search_path")
+	}
+
+	var schemaVersion int64
 	var schemaDirty bool
-	if verErr := pool.QueryRow(ctx, "SELECT version, dirty FROM public.schema_migrations LIMIT 1").Scan(&schemaVersion, &schemaDirty); verErr == nil && !schemaDirty && schemaVersion >= 30 {
-		requiredBankConnectionColumns = append(requiredBankConnectionColumns,
-			"last_validated_at", "last_validation_status", "last_validation_report_id",
-		)
+	if verErr := pool.QueryRow(ctx, "SELECT version, dirty FROM queue_sec.get_schema_migration_status()").Scan(&schemaVersion, &schemaDirty); verErr != nil {
+		return fmt.Errorf("worker pool failed to determine schema migration version via queue_sec.get_schema_migration_status(): %w", verErr)
+	}
+	if schemaDirty {
+		return fmt.Errorf("worker pool refuses startup: schema_migrations version %d is dirty", schemaVersion)
+	}
+	if schemaVersion < 31 {
+		return fmt.Errorf("worker pool requires schema_migrations version >= 31, got %d", schemaVersion)
+	}
+
+	requiredBankConnectionColumns := []string{
+		"sync_cursor", "sync_version", "active_sync_token", "sync_locked_until", "status", "error_message", "last_synced_at", "updated_at",
+		"last_validated_at", "last_validation_status", "last_validation_report_id",
 	}
 	for _, col := range requiredBankConnectionColumns {
 		var hasColUpdate bool
@@ -529,6 +574,15 @@ func ValidateWorkerPoolSecurity(ctx context.Context, pool *pgxpool.Pool) error {
 	err = pool.QueryRow(ctx, "SELECT has_function_privilege(CURRENT_USER, 'queue_sec.purge_expired_idempotency_keys(int)', 'EXECUTE')").Scan(&canPurgeIdemp)
 	if err != nil || !canPurgeIdemp {
 		return fmt.Errorf("worker role %q missing EXECUTE on queue_sec.purge_expired_idempotency_keys", rolName)
+	}
+
+	var canSelectSchemaMigrations bool
+	err = pool.QueryRow(ctx, "SELECT has_table_privilege(CURRENT_USER, 'public.schema_migrations', 'SELECT')").Scan(&canSelectSchemaMigrations)
+	if err != nil {
+		return fmt.Errorf("failed to check worker SELECT privilege on public.schema_migrations: %w", err)
+	}
+	if canSelectSchemaMigrations {
+		return fmt.Errorf("SECURITY VIOLATION: worker role %q must NOT have direct SELECT on public.schema_migrations", rolName)
 	}
 
 	// 8. Control queries: verify fail-closed deny-all when tenant context is unset

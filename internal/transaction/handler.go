@@ -895,19 +895,26 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var currentStatus string
+	var (
+		currentStatus   string
+		activeOpType    *string
+		activeSyncToken *uuid.UUID
+		syncLockedUntil *time.Time
+		dbNow           time.Time
+	)
 	err = database.WithFamilyTx(r.Context(), h.pool, familyID, func(tx pgx.Tx) error {
 		return tx.QueryRow(r.Context(), `
-			SELECT status FROM public.bank_connections
+			SELECT status, active_operation_type, active_sync_token, sync_locked_until, NOW()
+			FROM public.bank_connections
 			WHERE family_id = $1 AND id = $2
-		`, familyID, connID).Scan(&currentStatus)
+		`, familyID, connID).Scan(&currentStatus, &activeOpType, &activeSyncToken, &syncLockedUntil, &dbNow)
 	})
 	if err != nil {
 		writeConnError(w, r, err)
 		return
 	}
 
-	if err := CanValidateConnection(currentStatus); err != nil {
+	if err := CanValidateConnectionWithLease(currentStatus, activeOpType, activeSyncToken, syncLockedUntil, dbNow); err != nil {
 		if errors.Is(err, ErrConnectionDisconnected) || errors.Is(err, ErrReauthRequired) {
 			writeConnError(w, r, err)
 			return
@@ -945,13 +952,18 @@ func (h *Handler) HandleTriggerValidation(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Atomic CAS update: transition to validation_pending for asynchronous queue job
+	// Atomic CAS update: transition to validation_pending for asynchronous queue job,
+	// clearing any expired validation lease locks if reclaiming a stale validating state.
 	err = database.WithFamilyUserTx(r.Context(), h.pool, familyID, userID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(), `
 			UPDATE public.bank_connections
 			SET status = $1,
+			    active_sync_token = NULL,
+			    active_operation_type = NULL,
+			    sync_locked_until = NULL,
 			    updated_at = NOW()
 			WHERE family_id = $2 AND id = $3 AND status = $4
+			  AND (active_sync_token IS NULL OR sync_locked_until IS NULL OR sync_locked_until <= NOW())
 		`, ConnectionStateValidationPending, familyID, connID, currentStatus)
 		if err != nil {
 			return err

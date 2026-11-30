@@ -53,6 +53,22 @@ func TestComputeCrossSourceCandidateFingerprints(t *testing.T) {
 	if !found {
 		t.Fatalf("expected CSV second-truncated MSK fingerprint %s in online candidates %v", csvFP, onlineCands)
 	}
+
+	// Distinct operation timestamps sharing the same midnight clearing settledTime
+	// must NOT share any candidate fingerprint (ADV-71-001).
+	txMorning := time.Date(2026, 3, 15, 10, 0, 0, 0, time.UTC)
+	txAfternoon := time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC)
+	morningCands := ComputeCrossSourceCandidateFingerprints(accountID, "posted", &settled, txMorning, -35000, "RUB", "Coffee Shop")
+	afternoonCands := ComputeCrossSourceCandidateFingerprints(accountID, "posted", &settled, txAfternoon, -35000, "RUB", "Coffee Shop")
+	morningSet := make(map[string]struct{}, len(morningCands))
+	for _, fp := range morningCands {
+		morningSet[fp] = struct{}{}
+	}
+	for _, fp := range afternoonCands {
+		if _, overlap := morningSet[fp]; overlap {
+			t.Fatalf("distinct txTime purchases sharing midnight settledTime collided on candidate fingerprint %s", fp)
+		}
+	}
 }
 
 func TestClassifyBankEntryAccounting(t *testing.T) {

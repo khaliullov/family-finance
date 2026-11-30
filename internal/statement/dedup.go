@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/bits"
 	"sort"
 	"strings"
 	"time"
@@ -1277,357 +1276,34 @@ const (
 	// Lifecycle clearing/cancellation time bounds relative to the pending authorization timestamp.
 	// Lower bound (-48h): accommodates timezone offsets between POS/acquirer and bank UTC/MSK
 	// timestamps (up to 26h UTC-12..UTC+14), date-only midnight truncation, and minor clock skew.
-	// Upper bound (+14d): covers standard card network authorization-to-clearing/release windows
-	// (retail 1-3d; hotels/airlines/cross-border up to 14d). Anything outside fails closed.
-	lifecycleMinDeltaFromAuth = -48 * time.Hour
-	lifecycleMaxDeltaFromAuth = 14 * 24 * time.Hour
-
-	// Centralized, conservative settlement amount variance bounds (pure integer basis points,
-	// Integer-only relative settlement variance limits (basis points: 100 bps = 1%, 10000 bps = 100%).
-	// Absolute minor-unit caps are defined per ISO 4217 currency in currencySettlementPolicies below
-	// (Stage 6B.23 / LIMITATION-6B22-003) — unknown currencies fail closed to exact match only.
-	settlementGeneralBothChangedMaxBps uint64 = 200  // 2% max relative delta for non-tipping retail
-	settlementGeneralBillingOnlyMaxBps uint64 = 600  // 6% max billing-only clearing adjustment (exact op amount)
-	settlementTipSameCurMaxBps         uint64 = 1500 // 15% max relative delta for trusted tipping MCCs
-	settlementFXOnlyMaxBps             uint64 = 1000 // 10% max pure FX rate move (exact op amount)
-	settlementFXPlusTipOpMaxBps        uint64 = 1500 // 15% max op-currency delta on tipping MCC cross-currency
-	settlementFXPlusTipAccMaxBps       uint64 = 2000 // 20% max account-currency delta on tipping MCC cross-currency
+	lifecycleMinDeltaFromAuth = domain.LifecycleMinDeltaFromAuth
+	lifecycleMaxDeltaFromAuth = domain.LifecycleMaxDeltaFromAuth
 )
 
-// CurrencySettlementPolicy defines deterministic, integer-only, currency-calibrated minor-unit
-// thresholds for automatic pending->posted settlement matching.
-//
-// Financial rationale per supported currency (no external FX dependency, no float arithmetic):
-//   - RUB (2 decimals, kopecks): Preserves exact Stage 6B.21 thresholds without relaxation:
-//     50 RUB retail rounding, 100 RUB billing-only, 1,500 RUB tipping MCC, 2,500 RUB pure FX,
-//     500 RUB op / 2,500 RUB acc combined FX+tip.
-//   - USD (2 decimals, cents): Conservative major-currency bounds preventing multi-hundred-dollar
-//     auto-merges: $1.00 retail, $2.00 billing-only, $25.00 tipping MCC, $50.00 pure FX.
-//   - EUR (2 decimals, cents): Parallel to USD: €1.00 retail, €2.00 billing-only, €25.00 tip, €50.00 FX.
-//   - GBP (2 decimals, pence): Tighter nominal cap reflecting higher unit value: £1.00 / £2.00 / £20.00 / £40.00.
-//   - KZT (2 decimals, tiyn): Conservative ~5x RUB nominal scale: 250 / 500 / 7,500 / 12,500 KZT.
-//   - JPY (0 decimals, yen): Zero-decimal ISO 4217 exponent (1 minor unit = ¥1):
-//     ¥100 micro-hold floor, ¥150 retail, ¥300 billing-only, ¥3,500 tip, ¥7,500 FX.
-//   - Unknown/unlisted currencies: FAIL CLOSED to exact settlement match only (manual review required).
-type CurrencySettlementPolicy struct {
-	Decimals                 uint8  // ISO 4217 minor-unit exponent (e.g. 2 for RUB/USD/EUR/GBP/KZT, 0 for JPY)
-	MinVarianceBaseMinor     uint64 // Holds strictly below this minor-unit amount require exact match
-	GeneralBothChangedMaxAbs uint64 // Tier 1b: non-tipping/unknown MCC, both amounts changed (<= 2%)
-	GeneralBillingOnlyMaxAbs uint64 // Tier 1a: non-tipping/unknown MCC, exact opAmount (<= 6%)
-	TipSameCurMaxAbs         uint64 // Tier 2: trusted tipping MCC same-currency (<= 15%)
-	FXOnlyMaxAbs             uint64 // Tier 3: pure FX account-currency hard cap (<= 10%, exact opAmount)
-	FXPlusTipOpMaxAbs        uint64 // Tier 4: combined FX+tip operation-currency hard cap (<= 15%)
-	FXPlusTipAccMaxAbs       uint64 // Tier 4: combined FX+tip account-currency hard cap (<= 20%)
-	FXRoundingFloorMinor     uint64 // Rounding floor for tiny FX conversions (never bypasses FXOnlyMaxAbs)
-}
-
-var currencySettlementPolicies = map[string]CurrencySettlementPolicy{
-	"RUB": {
-		Decimals:                 2,
-		MinVarianceBaseMinor:     100,     // 1.00 RUB
-		GeneralBothChangedMaxAbs: 5_000,   // 50.00 RUB
-		GeneralBillingOnlyMaxAbs: 10_000,  // 100.00 RUB
-		TipSameCurMaxAbs:         150_000, // 1,500.00 RUB
-		FXOnlyMaxAbs:             250_000, // 2,500.00 RUB
-		FXPlusTipOpMaxAbs:        50_000,  // 500.00 RUB
-		FXPlusTipAccMaxAbs:       250_000, // 2,500.00 RUB
-		FXRoundingFloorMinor:     2,       // 0.02 RUB
-	},
-	"USD": {
-		Decimals:                 2,
-		MinVarianceBaseMinor:     100,   // $1.00
-		GeneralBothChangedMaxAbs: 100,   // $1.00
-		GeneralBillingOnlyMaxAbs: 200,   // $2.00
-		TipSameCurMaxAbs:         2_500, // $25.00
-		FXOnlyMaxAbs:             5_000, // $50.00
-		FXPlusTipOpMaxAbs:        2_500, // $25.00
-		FXPlusTipAccMaxAbs:       5_000, // $50.00
-		FXRoundingFloorMinor:     2,     // $0.02
-	},
-	"EUR": {
-		Decimals:                 2,
-		MinVarianceBaseMinor:     100,   // €1.00
-		GeneralBothChangedMaxAbs: 100,   // €1.00
-		GeneralBillingOnlyMaxAbs: 200,   // €2.00
-		TipSameCurMaxAbs:         2_500, // €25.00
-		FXOnlyMaxAbs:             5_000, // €50.00
-		FXPlusTipOpMaxAbs:        2_500, // €25.00
-		FXPlusTipAccMaxAbs:       5_000, // €50.00
-		FXRoundingFloorMinor:     2,     // €0.02
-	},
-	"GBP": {
-		Decimals:                 2,
-		MinVarianceBaseMinor:     100,   // £1.00
-		GeneralBothChangedMaxAbs: 100,   // £1.00
-		GeneralBillingOnlyMaxAbs: 200,   // £2.00
-		TipSameCurMaxAbs:         2_000, // £20.00
-		FXOnlyMaxAbs:             4_000, // £40.00
-		FXPlusTipOpMaxAbs:        2_000, // £20.00
-		FXPlusTipAccMaxAbs:       4_000, // £40.00
-		FXRoundingFloorMinor:     2,     // £0.02
-	},
-	"KZT": {
-		Decimals:                 2,
-		MinVarianceBaseMinor:     100,       // 1.00 KZT
-		GeneralBothChangedMaxAbs: 25_000,    // 250.00 KZT
-		GeneralBillingOnlyMaxAbs: 50_000,    // 500.00 KZT
-		TipSameCurMaxAbs:         750_000,   // 7,500.00 KZT
-		FXOnlyMaxAbs:             1_250_000, // 12,500.00 KZT
-		FXPlusTipOpMaxAbs:        250_000,   // 2,500.00 KZT
-		FXPlusTipAccMaxAbs:       1_250_000, // 12,500.00 KZT
-		FXRoundingFloorMinor:     2,         // 0.02 KZT
-	},
-	"JPY": {
-		Decimals:                 0,
-		MinVarianceBaseMinor:     100,   // ¥100 (0-decimal currency: 1 minor unit = ¥1)
-		GeneralBothChangedMaxAbs: 150,   // ¥150
-		GeneralBillingOnlyMaxAbs: 300,   // ¥300
-		TipSameCurMaxAbs:         3_500, // ¥3,500
-		FXOnlyMaxAbs:             7_500, // ¥7,500
-		FXPlusTipOpMaxAbs:        3_500, // ¥3,500
-		FXPlusTipAccMaxAbs:       7_500, // ¥7,500
-		FXRoundingFloorMinor:     2,     // ¥2
-	},
-}
-
-func lookupCurrencySettlementPolicy(currency string) (CurrencySettlementPolicy, bool) {
-	pol, ok := currencySettlementPolicies[strings.ToUpper(strings.TrimSpace(currency))]
-	return pol, ok
-}
-
-// tippingEligibleMCCs enumerates ISO 18245 merchant category codes where card-network post-auth
-// gratuity/tip adjustments are standard practice. Tipping eligibility is NEVER inferred from
-// merchant names or descriptions.
-//
-// Stage 6B.23 review removed:
-//   - 7512 (Automobile Rental Agency): security-deposit pre-auths, fuel/damage/toll adjustments
-//     are not tipping adjustments and must route to manual review.
-//   - 7011 (Lodging - Hotels/Motels/Resorts): incidental security holds and split room/ancillary
-//     folios carry high conflation risk and must route to manual review.
-var tippingEligibleMCCs = map[int]struct{}{
-	4121: {}, // Taxicabs and Limousines
-	5811: {}, // Caterers
-	5812: {}, // Eating Places, Restaurants
-	5813: {}, // Drinking Places (Alcoholic Beverages) - Bars, Taverns
-	5814: {}, // Fast Food Restaurants / Coffee Shops
-}
-
-func isValidISO18245MCC(mcc *int) bool {
-	return mcc != nil && *mcc >= 1 && *mcc <= 9999
-}
-
-// isTippingEligibleMCCPair enforces strict MCC provenance and compatibility (Stage 6B.23 / LIMITATION-6B22-002):
-//  1. Existing bank_transactions.mcc (exMCC) MUST be present, valid (1..9999), and in tippingEligibleMCCs.
-//     CSV/statement-supplied stMCC ALONE can NEVER widen automatic settlement tolerance when exMCC is NULL.
-//  2. If incoming stMCC is present, it MUST be valid (1..9999) AND equal to *exMCC (contradictory MCCs —
-//     even two different tipping MCCs such as 5812 vs 5813 — fail closed to general bounds).
-//  3. If exMCC is a trusted tipping MCC and stMCC is NULL (statement export omits MCC), trusted exMCC applies.
 func isTippingEligibleMCCPair(exMCC, stMCC *int) bool {
-	if !isValidISO18245MCC(exMCC) {
-		return false
-	}
-	if _, ok := tippingEligibleMCCs[*exMCC]; !ok {
-		return false
-	}
-	if stMCC != nil {
-		if !isValidISO18245MCC(stMCC) {
-			return false
-		}
-		if *stMCC != *exMCC {
-			return false
-		}
-	}
-	return true
+	return domain.IsTippingEligibleMCCPair(exMCC, stMCC)
 }
 
 var errAmbiguousExternalIDMatch = errors.New("multiple existing bank transactions matched external_id")
 
-// absUint64 returns |v| as uint64 without signed overflow even for math.MinInt64.
-func absUint64(v int64) uint64 {
-	if v < 0 {
-		return uint64(-(v + 1)) + 1
-	}
-	return uint64(v)
-}
-
-// absDiffUint64 returns |a - b| without underflow or overflow.
-func absDiffUint64(a, b uint64) uint64 {
-	if a >= b {
-		return a - b
-	}
-	return b - a
-}
-
-// withinBasisPoints128 evaluates diff/base <= maxBps/10000 using exact 128-bit integer arithmetic
-// (diff * 10000 <= base * maxBps) with zero floating-point arithmetic and zero overflow risk.
-func withinBasisPoints128(diff, base, maxBps uint64) bool {
-	if diff == 0 {
-		return true
-	}
-	if base == 0 {
-		return false
-	}
-	lHi, lLo := bits.Mul64(diff, 10000)
-	rHi, rLo := bits.Mul64(base, maxBps)
-	if lHi != rHi {
-		return lHi < rHi
-	}
-	return lLo <= rLo
-}
-
-// isSaneLifecycleTimestamp rejects zero/missing and obviously malformed timestamps.
 func isSaneLifecycleTimestamp(t time.Time) bool {
-	if t.IsZero() {
-		return false
-	}
-	y := t.UTC().Year()
-	return y >= 1970 && y <= 2100
+	return domain.IsSaneLifecycleTimestamp(t)
 }
 
-// isWithinLifecycleTimeWindow verifies that both authorization and clearing/cancellation timestamps
-// are present, well-formed, internally consistent, and within the bounded interval [-48h, +14d]
-// relative to the existing pending authorization timestamp. Missing timestamps never bypass bounds.
 func isWithinLifecycleTimeWindow(authTime, incomingTxTime time.Time, incomingSettledTime *time.Time, isSettlement bool) bool {
-	if !isSaneLifecycleTimestamp(authTime) || !isSaneLifecycleTimestamp(incomingTxTime) {
-		return false
-	}
-	authUTC := authTime.UTC()
-	txUTC := incomingTxTime.UTC()
-
-	deltaTx := txUTC.Sub(authUTC)
-	if deltaTx < lifecycleMinDeltaFromAuth || deltaTx > lifecycleMaxDeltaFromAuth {
-		return false
-	}
-
-	if incomingSettledTime != nil {
-		if !isSaneLifecycleTimestamp(*incomingSettledTime) {
-			return false
-		}
-		settledUTC := incomingSettledTime.UTC()
-		// Settled timestamp cannot precede its own operation timestamp by more than the timezone skew bound.
-		if settledUTC.Sub(txUTC) < lifecycleMinDeltaFromAuth {
-			return false
-		}
-		if isSettlement {
-			deltaSettle := settledUTC.Sub(authUTC)
-			if deltaSettle < lifecycleMinDeltaFromAuth || deltaSettle > lifecycleMaxDeltaFromAuth {
-				return false
-			}
-		}
-	}
-	return true
+	return domain.IsWithinLifecycleTimeWindow(authTime, incomingTxTime, incomingSettledTime, isSettlement)
 }
 
-// isSettlementAmountWithinBounds implements the integer-only, overflow-safe, MCC-aware
-// settlement amount variance policy distinguishing justified clearing adjustments (rounding,
-// documented tipping MCC adjustments, bounded FX clearing) from distinct purchases or reuse.
 func isSettlementAmountWithinBounds(
 	exAccountAmount, stAccountAmount int64, exAccountCur, stAccountCur string,
 	exOpAmount, stOpAmount int64, exOpCur, stOpCur string,
 	exMCC, stMCC *int,
 ) bool {
-	exAccC := strings.TrimSpace(exAccountCur)
-	stAccC := strings.TrimSpace(stAccountCur)
-	exOpC := strings.TrimSpace(exOpCur)
-	stOpC := strings.TrimSpace(stOpCur)
-	if exAccC == "" || stAccC == "" || !strings.EqualFold(exAccC, stAccC) {
-		return false
-	}
-	if exOpC == "" || stOpC == "" || !strings.EqualFold(exOpC, stOpC) {
-		return false
-	}
-	// Direction (sign) preservation on both account and operation amounts; zero only matches zero.
-	if (exAccountAmount < 0 && stAccountAmount > 0) || (exAccountAmount > 0 && stAccountAmount < 0) {
-		return false
-	}
-	if (exOpAmount < 0 && stOpAmount > 0) || (exOpAmount > 0 && stOpAmount < 0) {
-		return false
-	}
-	if (exAccountAmount == 0) != (stAccountAmount == 0) || (exOpAmount == 0) != (stOpAmount == 0) {
-		return false
-	}
-	// Exact settlement is always valid regardless of magnitude or currency policy.
-	if exAccountAmount == stAccountAmount && exOpAmount == stOpAmount {
-		return true
-	}
-
-	// Non-zero variance requires an explicitly calibrated currency policy for the account currency.
-	// Unknown/unlisted currencies fail closed to manual review (never silently auto-settled).
-	accPolicy, accSupported := lookupCurrencySettlementPolicy(exAccC)
-	if !accSupported {
-		return false
-	}
-
-	baseAcc := absUint64(exAccountAmount)
-	diffAcc := absDiffUint64(baseAcc, absUint64(stAccountAmount))
-	baseOp := absUint64(exOpAmount)
-	diffOp := absDiffUint64(baseOp, absUint64(stOpAmount))
-	tippingEligible := isTippingEligibleMCCPair(exMCC, stMCC)
-
-	// Cross-currency FX settlement (original operation currency != account billing currency)
-	if !strings.EqualFold(exOpC, exAccC) {
-		if exOpAmount == stOpAmount {
-			// Pure FX clearing: enforce BOTH relative cap (10%) AND currency-calibrated hard absolute cap.
-			if baseAcc < accPolicy.MinVarianceBaseMinor {
-				return diffAcc <= accPolicy.FXRoundingFloorMinor && diffAcc <= baseAcc
-			}
-			if diffAcc > accPolicy.FXOnlyMaxAbs {
-				return false
-			}
-			return withinBasisPoints128(diffAcc, baseAcc, settlementFXOnlyMaxBps) || diffAcc <= accPolicy.FXRoundingFloorMinor
-		}
-		// Combined tip + FX change: strictly restricted to trusted tipping MCCs AND supported op currency.
-		if !tippingEligible {
-			return false
-		}
-		opPolicy, opSupported := lookupCurrencySettlementPolicy(exOpC)
-		if !opSupported {
-			return false
-		}
-		if baseOp < opPolicy.MinVarianceBaseMinor || baseAcc < accPolicy.MinVarianceBaseMinor {
-			return false
-		}
-		if diffOp > opPolicy.FXPlusTipOpMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementFXPlusTipOpMaxBps) {
-			return false
-		}
-		if diffAcc > accPolicy.FXPlusTipAccMaxAbs {
-			return false
-		}
-		return withinBasisPoints128(diffAcc, baseAcc, settlementFXPlusTipAccMaxBps)
-	}
-
-	// Same-currency settlement: micro-holds below currency floor require exact amount match.
-	if baseAcc < accPolicy.MinVarianceBaseMinor || baseOp < accPolicy.MinVarianceBaseMinor {
-		return false
-	}
-
-	// Tier 2: Trusted tipping MCCs only (15% relative, currency-calibrated absolute cap).
-	if tippingEligible {
-		if diffAcc > accPolicy.TipSameCurMaxAbs || !withinBasisPoints128(diffAcc, baseAcc, settlementTipSameCurMaxBps) {
-			return false
-		}
-		if diffOp > accPolicy.TipSameCurMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementTipSameCurMaxBps) {
-			return false
-		}
-		return true
-	}
-
-	// Tier 1a: Non-tipping/unknown MCC where original operation amount is exact and only billing amount shifted.
-	if exOpAmount == stOpAmount {
-		if diffAcc > accPolicy.GeneralBillingOnlyMaxAbs {
-			return false
-		}
-		return withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBillingOnlyMaxBps)
-	}
-
-	// Tier 1b: Non-tipping/unknown MCC where both amounts changed (strict 2% / currency-calibrated cap).
-	if diffAcc > accPolicy.GeneralBothChangedMaxAbs || !withinBasisPoints128(diffAcc, baseAcc, settlementGeneralBothChangedMaxBps) {
-		return false
-	}
-	if diffOp > accPolicy.GeneralBothChangedMaxAbs || !withinBasisPoints128(diffOp, baseOp, settlementGeneralBothChangedMaxBps) {
-		return false
-	}
-	return true
+	return domain.IsSettlementAmountWithinBounds(
+		exAccountAmount, stAccountAmount, exAccountCur, stAccountCur,
+		exOpAmount, stOpAmount, exOpCur, stOpCur,
+		exMCC, stMCC,
+	)
 }
 
 // evaluateCardMaskCompatibility evaluates card identity across incoming staged and existing rows.
@@ -2329,9 +2005,16 @@ func MatchStagedRows(
 			return nil, fmt.Errorf("failed to query fingerprint multiplicity: %w", err)
 		}
 
-		// Exclude already-claimed transactions and any existing transaction whose non-empty external_id
-		// conflicts with this incoming row's non-empty source_external_id.
-		matchedTxs := filterConflictingExternalIDs(allMatchedTxs, st.SourceExternalID, claimedExistingIDs)
+		// Exclude already-claimed transactions, external_id conflicts, and false same-status
+		// fingerprint collisions where two distinct transactions (>2s apart) shared a clearing date.
+		rawMatched := filterConflictingExternalIDs(allMatchedTxs, st.SourceExternalID, claimedExistingIDs)
+		var matchedTxs []fingerprintMatchRow
+		for _, m := range rawMatched {
+			if m.bookingStatus == st.BookingStatus && !m.matchedManualAlias && domain.AbsDuration(m.transactionTime, st.TransactionTime) > 2*time.Second {
+				continue
+			}
+			matchedTxs = append(matchedTxs, m)
+		}
 
 		if len(matchedTxs) > 0 {
 			if len(matchedTxs) == 1 {
@@ -2501,10 +2184,8 @@ func MatchStagedRows(
 		}
 
 		// 5. Priority 4: Fuzzy & Cross-Source Candidate Match (exact amount & currency within +/- 3 days)
-		clearingTime := st.TransactionTime.UTC()
-		if st.SettledTime != nil && !st.SettledTime.IsZero() {
-			clearingTime = st.SettledTime.UTC()
-		}
+		// Anchor window on authoritative TransactionTime (operation timestamp), never batch SettledTime (ADV-71-001).
+		txRefTime := st.TransactionTime.UTC()
 
 		fRows, err := tx.Query(ctx, `
 			SELECT id, external_id, raw_description, transaction_time, posted_time
@@ -2516,7 +2197,7 @@ func MatchStagedRows(
 			  AND UPPER(account_currency) = UPPER($4)
 			  AND transaction_time BETWEEN ($5::TIMESTAMPTZ - INTERVAL '3 days') AND ($5::TIMESTAMPTZ + INTERVAL '3 days')
 			ORDER BY ABS(EXTRACT(EPOCH FROM (transaction_time - $5::TIMESTAMPTZ))) ASC, id ASC
-		`, familyID, accountID, st.AccountAmountMinor, st.AccountCurrency, clearingTime)
+		`, familyID, accountID, st.AccountAmountMinor, st.AccountCurrency, txRefTime)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query fuzzy duplicate candidates for row %d: %w", r.RowIndex, err)
 		}
@@ -2526,6 +2207,7 @@ func MatchStagedRows(
 			rawDesc    string
 			txTime     time.Time
 			postedTime *time.Time
+			txDiff     time.Duration
 		}
 		var eligible []fuzzyCandidate
 		for fRows.Next() {
@@ -2538,6 +2220,7 @@ func MatchStagedRows(
 				continue
 			}
 			if !claimedExistingIDs[cand.id] {
+				cand.txDiff = domain.AbsDuration(cand.txTime, st.TransactionTime)
 				eligible = append(eligible, cand)
 			}
 		}
@@ -2547,30 +2230,82 @@ func MatchStagedRows(
 		}
 		fRows.Close()
 
-		// Pass 1: Cross-source exact timestamp (±2s) + comment-stripped description match
+		// Pass 1: Cross-source exact TransactionTime (±2s) + comment-stripped description match.
+		// PostedTime/SettledTime proximity alone is NEVER treated as exact identity (ADV-71-001),
+		// and ties require strict exactness ranking or homogeneous multiplicity parity (ADV-71-003).
+		var pass1 []fuzzyCandidate
 		for _, cand := range eligible {
 			if !domain.DescriptionsMatchCrossSource(cand.rawDesc, st.RawDescription) {
 				continue
 			}
-			txDiff := cand.txTime.UTC().Sub(st.TransactionTime.UTC())
-			if txDiff < 0 {
-				txDiff = -txDiff
+			if cand.txDiff <= 2*time.Second {
+				pass1 = append(pass1, cand)
 			}
-			postedMatch := false
-			if cand.postedTime != nil && st.SettledTime != nil && !st.SettledTime.IsZero() {
-				pDiff := cand.postedTime.UTC().Sub(st.SettledTime.UTC())
-				if pDiff < 0 {
-					pDiff = -pDiff
+		}
+		if len(pass1) > 0 {
+			sort.SliceStable(pass1, func(a, b int) bool {
+				if pass1[a].txDiff != pass1[b].txDiff {
+					return pass1[a].txDiff < pass1[b].txDiff
 				}
-				postedMatch = pDiff <= 2*time.Second
+				return pass1[a].id.String() < pass1[b].id.String()
+			})
+			bestDiff := pass1[0].txDiff
+			var bestTier []fuzzyCandidate
+			for _, cand := range pass1 {
+				if cand.txDiff == bestDiff {
+					bestTier = append(bestTier, cand)
+				}
 			}
-			if txDiff <= 2*time.Second || postedMatch {
-				candID := cand.id
-				claimedExistingIDs[candID] = true
+
+			autoSkip := len(bestTier) == 1
+			if len(bestTier) > 1 {
+				homogeneous := true
+				firstDesc := domain.CanonicalizeDescription(bestTier[0].rawDesc)
+				for _, cand := range bestTier[1:] {
+					if domain.CanonicalizeDescription(cand.rawDesc) != firstDesc {
+						homogeneous = false
+						break
+					}
+					if externalIDsConflict(bestTier[0].extID, cand.extID) {
+						homogeneous = false
+						break
+					}
+				}
+				if homogeneous {
+					remainingCompatible := 0
+					for j := i; j < len(rows); j++ {
+						rr := rows[j]
+						if strings.ToLower(strings.TrimSpace(rr.BookingStatus)) != "posted" {
+							continue
+						}
+						if rr.AccountAmountMinor != st.AccountAmountMinor || !strings.EqualFold(strings.TrimSpace(rr.AccountCurrency), strings.TrimSpace(st.AccountCurrency)) {
+							continue
+						}
+						if domain.AbsDuration(rr.TransactionTime, st.TransactionTime) > 2*time.Second {
+							continue
+						}
+						if !domain.DescriptionsMatchCrossSource(rr.RawDescription, st.RawDescription) {
+							continue
+						}
+						if externalIDsConflict(bestTier[0].extID, rr.SourceExternalID) {
+							continue
+						}
+						remainingCompatible++
+					}
+					autoSkip = remainingCompatible >= len(bestTier)
+				}
+			}
+
+			candID := bestTier[0].id
+			claimedExistingIDs[candID] = true
+			if autoSkip {
 				st.DuplicateStatus = DuplicateStatusConfirmed
 				st.ResolutionAction = ResolutionActionSkipDuplicate
 				st.MatchedExistingTxID = &candID
-				break
+			} else {
+				st.DuplicateStatus = DuplicateStatusPotential
+				st.ResolutionAction = ResolutionActionPending
+				st.MatchedExistingTxID = &candID
 			}
 		}
 		// Pass 2: Remaining fuzzy candidates within ±3d (different description, or cross-source external-ID row) require explicit user review.
