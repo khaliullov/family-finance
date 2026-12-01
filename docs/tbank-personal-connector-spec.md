@@ -20,7 +20,7 @@ From empirical analysis of `report-sess-20261124T110648Z-756169c4.json`, the fol
 
 | Endpoint Family | Method | Normalized Path | Category | Classification Confidence | Evidence Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Transaction History** | `GET` | `/mybank/api/operations/timeline/public/legacy/v1/operations` | `transactions` | **0.95** | **Observed** (7 distinct query variants) |
+| **Transaction History** | `GET` | `/mybank/api/operations/timeline/public/legacy/v1/operations` | `transactions` | **0.95** | **Response Observed** (`has_date_params` flag only; query names/formats **`UNKNOWN` / `HYPOTHESIS`**) |
 | **Account & Card Portfolio** | `GET` | `/api/common/v1/accounts_light_ib` | `accounts` | **0.60** | **Observed** (Primary retail portfolio) |
 | **Account Details & Holds** | `GET` | `/api/common/v1/account_details_ib` | `accounts` | **0.60** | **Observed** (Includes `authorizationsAmount`) |
 | **Account Statements** | `GET` | `/api/common/v1/statements` | `statements` | **0.70** | **Observed** (Periodic balances and turnover) |
@@ -307,15 +307,21 @@ The parsing algorithm (`ParseMinorUnits`) operates strictly on ASCII text string
 
 ---
 
-## 7. Pagination and Date Filtering
+## 7. Pagination, Date Filtering, Request Headers & Error Contracts (`UNKNOWN` / `HYPOTHESIS`)
 
-### 7.1 Observed Query Behavior
-In session `sess-20261124T110648Z-756169c4`, the endpoint `/mybank/api/operations/timeline/public/legacy/v1/operations` was observed across 7 calls:
-- Query parameters observed include date range bounds (`start`, `end`, `from`, `to`).
-- Timestamps in queries use epoch millisecond formatting.
-- Responses return a page of operations under `payload[]`.
-- **Speculative Pagination Prohibited**: The connector queries date-bounded batches within the requested lookback window. Speculative cursor pagination (`cursor`, `page`, `offset`) is avoided until empirical evidence demonstrates cursor mechanics.
-- **Safety Boundaries**: Maximum batch size is clamped (100 operations) and response body sizes are strictly bounded (10 MB) to prevent denial-of-service.
+### 7.1 Evidence Correction & Current Contract Status
+> [!IMPORTANT]
+> **Specification Conflict Resolution:** Earlier revisions of this section stated that `start`, `end`, `from`, `to` query parameter names and epoch millisecond formatting were observed in `sess-20261124T110648Z-756169c4`. Re-audit confirmed that `tbank-capture` at that time had **no `page.on('request')` observer** and only recorded a boolean `has_date_params` flag while stripping all query parameters. Therefore:
+> - Exact query parameter names for operations filtering and pagination (`start`/`end` vs `from`/`to` vs cursor/offset/limit) are **`UNKNOWN` / `HYPOTHESIS`**.
+> - Date/time query value encoding (epoch milliseconds vs ISO-8601 date/datetime strings) is **`UNKNOWN` / `HYPOTHESIS`**.
+> - Required non-cookie client request headers (e.g. `x-app-version`, `x-client-version`, device/CSRF header presence) are **`UNKNOWN` / `HYPOTHESIS`**.
+> - Live `WAITING` pending authorization hold response shapes and HTTP `401` / `403` / `429` error payloads are **`UNKNOWN` / `HYPOTHESIS`**.
+> - Stage 7.2-A added the passive, value-redacted `RequestObserver` (`OnRequest`) to `tbank-capture`, but all live request contract details remain **UNVERIFIED / `PENDING_MANUAL_DISCOVERY`** until the user completes a manual authenticated live walkthrough (Stage 7.2-B).
+
+- **Hypothesized Behavior Requiring Live Verification**:
+  - Responses return a page of operations under `payload[]`.
+  - **Speculative Production Hardcoding Prohibited**: Production Go client query builders, pagination loops, and header requirements MUST NOT treat `start`/`end`/`from`/`to` or epoch-ms encoding as empirically confirmed until Stage 7.2-B discovery reports record the actual redacted `request_signatures` metadata.
+  - **Safety Boundaries**: Maximum batch size should be clamped (100 operations) and response body sizes strictly bounded (10 MB) to prevent denial-of-service.
 
 ---
 
@@ -327,9 +333,9 @@ Every API endpoint and capability documented in this specification is categorize
 - **INFERRED**: Deduced from adjacent schemas or standard retail banking behavior; requires runtime validation.
 - **NOT OBSERVED**: Unverified hypothesis or deliberately filtered out; requires runtime validation or explicit fallback.
 
-| Endpoint / Capability | Method & Path | Evidence Status | Source Report & Session ID | Fields Directly Observed in Response | Fields Assumed or Inferred | Stage 5 Runtime Requirement / Fallback |
+| Endpoint / Capability | Method & Path | Evidence Status | Source Report & Session ID | Fields Directly Observed in Response | Fields Assumed or Inferred (`UNKNOWN` / `HYPOTHESIS`) | Stage 5+ Runtime Requirement / Discovery Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Retail Operations Timeline** | `GET /mybank/api/operations/timeline/public/legacy/v1/operations` | **OBSERVED** | `report-sess-20261124T110648Z-756169c4.json`<br>(`sess-20261124T110648Z-756169c4`) | `account`, `accountAmount.{currency,value}`, `amount.{currency,value}`, `operationId.value`, `operationTime.milliseconds`, `debitingTime.milliseconds`, `authorizationId`, `status`, `type`, `description`, `category.{id,name}`, `spendingCategory.{id,name}`, `card`, `cardNumber`, `mcc`, `mccString`, `brand.{name,logo}`, `payment.{paymentId,feeAmount,fieldsValues}`, `operationTransferred` | Response schema during active, unsettled pending hold window (`debitingTime == nil` or 0) inferred from schema structure. Multi-month pagination cursor parameter name inferred. | **Runtime Validation**: Validate `debitingTime` presence to classify `posted` vs `pending`.<br>**Fallback**: Fall back to date window query (`start`/`end` epoch ms) if cursor pagination fails. |
+| **Retail Operations Timeline** | `GET /mybank/api/operations/timeline/public/legacy/v1/operations` | **PARTIALLY OBSERVED** (Response schema observed; request contract `UNKNOWN`) | `report-sess-20261124T110648Z-756169c4.json`<br>(`sess-20261124T110648Z-756169c4`) | `account`, `accountAmount.{currency,value}`, `amount.{currency,value}`, `operationId.value`, `operationTime.milliseconds`, `debitingTime.milliseconds`, `authorizationId`, `status`, `type`, `description`, `category.{id,name}`, `spendingCategory.{id,name}`, `card`, `cardNumber`, `mcc`, `mccString`, `brand.{name,logo}`, `payment.{paymentId,feeAmount,fieldsValues}`, `operationTransferred` | **UNKNOWN / HYPOTHESIS**: Query parameter names (`start`/`end`/`from`/`to`?), date format (epoch ms vs ISO), pagination mechanism/cursor, required client headers, and active unsettled hold (`WAITING`) or `401`/`403`/`429` error payloads (prior capture lacked `OnRequest`). | **Stage 7.2-B Gate**: Verify exact request query parameter names, value types, and allowlisted header names via `tbank-capture` `RequestObserver` during user walkthrough.<br>**Runtime Validation**: Validate `debitingTime` presence to classify `posted` vs `pending`. |
 | **Account & Card Portfolio** | `GET /api/common/v1/accounts_light_ib` | **OBSERVED** | `report-sess-20261124T110648Z-756169c4.json`<br>(`sess-20261124T110648Z-756169c4`) | `id`, `name`, `accountType`, `status`, `moneyAmount.{currency,value}`, `creditLimit.{currency,value}`, `card.{id,name,primary,status,paymentSystem,value,expiration}`, `cards[].{id,name,primary,status,paymentSystem,value,isVirtual}`, `nextStatementDate`, `lastStatementDate` | Foreign currency multi-account sub-wallets under single credit/debit master contract inferred. | **Runtime Validation**: Validate account status (`"NORM"` -> `"ACTIVE"`).<br>**Fallback**: Fall back to single `card` object if `cards[]` array is empty. |
 | **Account Details & Holds** | `GET /api/common/v1/account_details_ib` | **OBSERVED** | `report-sess-20261124T110648Z-756169c4.json`<br>(`sess-20261124T110648Z-756169c4`) | `accountGroup`, `accountType`, `authorizationsAmount.{currency,value}`, `creationDate.milliseconds`, `creditLimit.{currency,value}`, `currency.{code,name,strCode}` | Itemized breakdown of holds (inferred that `authorizationsAmount` is aggregate hold sum, not a list of hold items). | **Runtime Validation**: Validate `authorizationsAmount` against sum of pending transactions.<br>**Fallback**: Use for balance reconciliation; do not block timeline ingestion. |
 | **Account Statements** | `GET /api/common/v1/statements` | **OBSERVED** | `report-sess-20261124T110648Z-756169c4.json`<br>(`sess-20261124T110648Z-756169c4`) | `balance.{currency,value}`, `availableLimit.{currency,value}`, `billedDebt.{currency,value}`, `arrestAmount.{currency,value}` | Statement cycle boundary dates mapping to calendar month inferred. | **Fallback**: Supplementary balance audit only; not on critical ingestion path. |
@@ -382,5 +388,5 @@ The following capabilities are explicitly classified as unsupported or unverifie
    - Captured sessions contained settled (`status == "SUCCESS"`) transactions. The exact schema during the 1–3 day authorization hold window (e.g. field nullability of `debitingTime`) remains partially observed. Synthetic fingerprint merging is prohibited.
 3. **Refund-to-Purchase Parent Linkage**:
    - T-Bank personal operations timeline payloads do not supply a parent operation pointer for refunds. Attempting to link refunds to purchases via synthetic matching is prohibited; refunds are processed as independent credit transactions.
-4. **Speculative Cursor Pagination**:
-   - Multi-month timeline requests using speculative cursor parameters (`cursor`, `offset`, `page`) are not implemented. Only date-bounded window queries (`start`/`end`) are supported.
+4. **Pagination & Query Contract Unverified (`UNKNOWN` / `HYPOTHESIS`)**:
+   - Multi-month timeline requests using speculative cursor parameters (`cursor`, `offset`, `page`) are not implemented, and even date-bounded query parameter names/formats (`start`/`end` vs `from`/`to`, epoch ms vs ISO) remain unverified hypotheses pending Stage 7.2-B manual live request discovery.

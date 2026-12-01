@@ -50,14 +50,19 @@ Based on session `sess-20261122T145129Z-5b208342` from `tbank-capture` (1,677 ob
 - ⚠️ **Required Request Headers:** Whether internal bank microservices require specific client headers (e.g. `x-app-version`, device fingerprint hashes, or specific `Accept` headers) is **unverified**.
 - ⚠️ **Statement Endpoint Semantics:** Whether `/statements` returns structured JSON summaries or links to downloadable PDF statements is **unverified**.
 
-### 3.4 Live Verification Required for Production T-Bank Connector (Stage 0B.1 Non-Blocking Gate)
-The discovery pipeline in `tbank-capture` must be extended with Playwright request listeners (`page.on('request')`) to capture and verify:
-1. Exact HTTP query parameter names and value formats for `GET .../operations`.
-2. Pagination termination behavior (empty JSON array vs HTTP 404 vs cursor null).
-3. HTTP error response structures upon session timeout (HTTP 401 vs HTTP 403 vs JSON payload `status="FAILED"`).
+### 3.4 Live Verification Status & Stage 7.2-B Manual Walkthrough Protocol (`PENDING_MANUAL_DISCOVERY`)
+
+Stage 7.2-A implemented the passive, value-redacted `RequestObserver` (`page.on('request')`) and security/lifecycle hardening in `khaliullov/tbank-capture`, verified offline against unit tests, canary injection suites, and real headless Chromium + `httptest` simulations. **However, no live authenticated T-Bank session has been run yet.** All live request query parameters, date encodings, pagination cursors/limits, required client headers, live `WAITING` holds, and `401`/`403`/`429` error shapes remain **`UNKNOWN` / `HYPOTHESIS`** until the user performs a manual authenticated walkthrough:
+
+1. Start `tbank-capture` locally in visible Chromium mode (`HEADLESS=false`, `DISCOVERY_RAW_CAPTURE=false`) — no agent automation touches login, OTP, MFA, PIN, or CAPTCHA.
+2. Authenticate manually in the Chromium window.
+3. Send `/discovery_start` in Telegram from your authorized private chat after login completes.
+4. Browse manually: accounts portfolio, card views, operations feed, scroll/page through history, change date filters, and inspect statements (including any pending/`WAITING` holds if present).
+5. Send `/discovery_stop` to flush barriers and generate the redacted Markdown/JSON report under `./data/discovery/reports/`.
+6. Review the generated `request_signatures` and endpoint schemas before clearing any Stage 7.3 Go connector work.
 
 > [!IMPORTANT]
-> **Scoping & Non-Blocking Rule:** No coding agent shall write hardcoded production query parameter builders or pagination loops for live T-Bank operations until request contracts are captured and verified via request interception.
+> **Scoping & Non-Blocking Rule:** No coding agent shall write hardcoded production query parameter builders or pagination loops for live T-Bank operations until live `request_signatures` are empirically captured during the manual walkthrough above (`Stage 7.2-B`).
 > **However, this gate is strictly NON-BLOCKING for Stage 0A (Core Financial Foundation) and Stage 1 (Core Domain & Database).** Core domain development, two-layer ledger modeling, and consistency tests proceed independently using versioned empirical fixtures and mock connectors.
 
 ---
