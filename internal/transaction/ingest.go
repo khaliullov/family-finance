@@ -232,29 +232,55 @@ func IngestBatch(
 		if rawDesc == "" {
 			rawDesc = "UNSPECIFIED"
 		}
+		var incomingMerchantPtr *string
+		if m := strings.TrimSpace(dto.MerchantName); m != "" {
+			incomingMerchantPtr = &m
+		}
+		var incomingCardMask *string
+		if cardID != nil {
+			var mask *string
+			err := tx.QueryRow(ctx, `
+				SELECT masked_pan
+				FROM public.cards
+				WHERE family_id = $1 AND account_id = $2 AND id = $3
+			`, familyID, accountID, *cardID).Scan(&mask)
+			if err != nil && err != pgx.ErrNoRows {
+				return nil, fmt.Errorf("failed to query incoming card mask: %w", err)
+			}
+			if mask != nil && strings.TrimSpace(*mask) != "" {
+				trimmed := strings.TrimSpace(*mask)
+				incomingCardMask = &trimmed
+			}
+		}
 
-		// 4. Deduplication Priority 1: Match by ExternalID
+		// 4. Deduplication Priority 1: Match by ExternalID (family + account scoped).
+		// Note: provider external_id correlates lifecycle updates, but MUST NEVER bypass financial,
+		// currency/sign, card, lifecycle window, or canonical merchant identity validation (ADV-71R5-002).
 		if extIDPtr != nil {
 			var existingBT domain.BankTransaction
 			var existingAmountMinor, existingAccountMinor int64
 			var existingCur, existingAccCur string
 			var existingStatus string
+			var existingBTCardMask, existingCardPAN *string
 
 			err := tx.QueryRow(ctx, `
-				SELECT id, family_id, account_id, card_id, raw_payload_id,
-				       external_id, external_auth_id, fingerprint_hash, fingerprint_sequence,
-				       amount_minor, currency, account_amount_minor, account_currency,
-				       booking_status, operation_type, transaction_time, posted_time,
-				       merchant_name, raw_description, mcc, bank_category
-				FROM public.bank_transactions
-				WHERE family_id = $1 AND account_id = $2 AND external_id = $3
-				FOR UPDATE
+				SELECT bt.id, bt.family_id, bt.account_id, bt.card_id, bt.raw_payload_id,
+				       bt.external_id, bt.external_auth_id, bt.fingerprint_hash, bt.fingerprint_sequence,
+				       bt.amount_minor, bt.currency, bt.account_amount_minor, bt.account_currency,
+				       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time,
+				       bt.merchant_name, bt.raw_description, bt.mcc, bt.bank_category,
+				       bt.card_mask, c.masked_pan
+				FROM public.bank_transactions bt
+				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
+				WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.external_id = $3
+				FOR UPDATE OF bt
 			`, familyID, accountID, *extIDPtr).Scan(
 				&existingBT.ID, &existingBT.FamilyID, &existingBT.AccountID, &existingBT.CardID, &existingBT.RawPayloadID,
 				&existingBT.ExternalID, &existingBT.ExternalAuthID, &existingBT.FingerprintHash, &existingBT.FingerprintSequence,
 				&existingAmountMinor, &existingCur, &existingAccountMinor, &existingAccCur,
 				&existingStatus, &existingBT.OperationType, &existingBT.TransactionTime, &existingBT.PostedTime,
 				&existingBT.MerchantName, &existingBT.RawDescription, &existingBT.MCC, &existingBT.BankCategory,
+				&existingBTCardMask, &existingCardPAN,
 			)
 
 			if err == nil {
@@ -263,98 +289,26 @@ func IngestBatch(
 				existingBT.AccountAmount = domain.MustNewMoney(existingAccountMinor, existingAccCur)
 				existingBT.BookingStatus = domain.BookingStatus(existingStatus)
 
-				// Already in final immutable state (posted or cancelled) -> skip and check discrepancies
+				cardConflict, cardAmbig, err := evaluateOnlinePriority1Card(
+					ctx, tx, familyID, accountID, existingBT.CardID, cardID, existingBTCardMask, existingCardPAN, incomingCardMask,
+				)
+				if err != nil {
+					return nil, err
+				}
+
+				// Already in final immutable state (posted or cancelled) -> skip and record all discrepancies
 				if existingBT.IsTerminal() {
 					stats.TransactionsSkipped++
-					var disc []ReconciliationDiscrepancy
-					now := time.Now().UTC()
-					if existingBT.AccountAmount.AmountMinor() != accountMinor {
-						disc = append(disc, ReconciliationDiscrepancy{
-							FamilyID:          familyID,
-							BankConnectionID:  connectionID,
-							BankTransactionID: &existingBT.ID,
-							ExternalID:        *extIDPtr,
-							TransactionID:     existingBT.ID,
-							Field:             "amount",
-							RecordedValue:     SanitizeDiscrepancyValue(fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor())),
-							IncomingValue:     SanitizeDiscrepancyValue(fmt.Sprintf("%d", accountMinor)),
-							DetectedAt:        now,
-						})
-					}
-					if existingBT.AccountAmount.Currency() != accountCurrency {
-						disc = append(disc, ReconciliationDiscrepancy{
-							FamilyID:          familyID,
-							BankConnectionID:  connectionID,
-							BankTransactionID: &existingBT.ID,
-							ExternalID:        *extIDPtr,
-							TransactionID:     existingBT.ID,
-							Field:             "currency",
-							RecordedValue:     SanitizeDiscrepancyValue(existingBT.AccountAmount.Currency()),
-							IncomingValue:     SanitizeDiscrepancyValue(accountCurrency),
-							DetectedAt:        now,
-						})
-					}
-					if strings.TrimSpace(existingBT.RawDescription) != strings.TrimSpace(dto.RawDescription) {
-						disc = append(disc, ReconciliationDiscrepancy{
-							FamilyID:          familyID,
-							BankConnectionID:  connectionID,
-							BankTransactionID: &existingBT.ID,
-							ExternalID:        *extIDPtr,
-							TransactionID:     existingBT.ID,
-							Field:             "description",
-							RecordedValue:     SanitizeDiscrepancyValue(existingBT.RawDescription),
-							IncomingValue:     SanitizeDiscrepancyValue(dto.RawDescription),
-							DetectedAt:        now,
-						})
-					}
-					if dto.SettledTime != nil && !dto.SettledTime.IsZero() && existingBT.PostedTime != nil && !existingBT.PostedTime.Equal(*dto.SettledTime) {
-						disc = append(disc, ReconciliationDiscrepancy{
-							FamilyID:          familyID,
-							BankConnectionID:  connectionID,
-							BankTransactionID: &existingBT.ID,
-							ExternalID:        *extIDPtr,
-							TransactionID:     existingBT.ID,
-							Field:             "settled_time",
-							RecordedValue:     SanitizeDiscrepancyValue(existingBT.PostedTime.Format(time.RFC3339)),
-							IncomingValue:     SanitizeDiscrepancyValue(dto.SettledTime.Format(time.RFC3339)),
-							DetectedAt:        now,
-						})
-					}
-					if existingBT.BookingStatus != bookingStatus {
-						disc = append(disc, ReconciliationDiscrepancy{
-							FamilyID:          familyID,
-							BankConnectionID:  connectionID,
-							BankTransactionID: &existingBT.ID,
-							ExternalID:        *extIDPtr,
-							TransactionID:     existingBT.ID,
-							Field:             "booking_status",
-							RecordedValue:     SanitizeDiscrepancyValue(string(existingBT.BookingStatus)),
-							IncomingValue:     SanitizeDiscrepancyValue(string(bookingStatus)),
-							DetectedAt:        now,
-						})
+					disc := collectOnlineTerminalDiscrepancies(
+						familyID, connectionID, *extIDPtr, existingBT,
+						nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+						dto.SettledTime, bookingStatus, incomingMerchantPtr, rawDesc,
+						cardConflict || cardAmbig,
+					)
+					if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+						return nil, err
 					}
 					if len(disc) > 0 {
-						for i := range disc {
-							hash := ComputeDiscrepancyIdempotencyHash(
-								familyID, existingBT.ID, disc[i].Field, disc[i].RecordedValue, disc[i].IncomingValue,
-							)
-							disc[i].IdempotencyHash = hash
-
-							_, err := tx.Exec(ctx, `
-								INSERT INTO public.reconciliation_discrepancies (
-									family_id, bank_connection_id, bank_transaction_id,
-									external_id, field, recorded_value, incoming_value,
-									idempotency_hash, detected_at
-								) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-								ON CONFLICT (family_id, idempotency_hash) DO NOTHING
-							`, familyID, connectionID, existingBT.ID, disc[i].ExternalID, disc[i].Field, disc[i].RecordedValue, disc[i].IncomingValue, hash, disc[i].DetectedAt)
-							if err != nil {
-								return nil, fmt.Errorf("failed to persist reconciliation discrepancy: %w", err)
-							}
-						}
-
-						stats.DiscrepanciesDetected += len(disc)
-						stats.Discrepancies = append(stats.Discrepancies, disc...)
 						slog.WarnContext(ctx, "Provider attempted modification of immutable terminal transaction without separate correction event",
 							"external_id", *extIDPtr,
 							"transaction_id", existingBT.ID,
@@ -366,6 +320,19 @@ func IngestBatch(
 
 				// Pending hold transitioning to posted settlement
 				if existingBT.BookingStatus == domain.StatusPending && bookingStatus == domain.StatusPosted {
+					disc := validateOnlinePendingToPosted(
+						familyID, connectionID, *extIDPtr, existingBT,
+						nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+						dto.TransactionTime, dto.SettledTime, incomingMerchantPtr, rawDesc, dto.MCC,
+						cardConflict || cardAmbig,
+					)
+					if len(disc) > 0 {
+						if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+							return nil, err
+						}
+						stats.TransactionsSkipped++
+						continue
+					}
 					settledTime := dto.TransactionTime
 					if dto.SettledTime != nil && !dto.SettledTime.IsZero() {
 						settledTime = *dto.SettledTime
@@ -385,6 +352,19 @@ func IngestBatch(
 
 				// Pending hold cancelled/voided
 				if existingBT.BookingStatus == domain.StatusPending && bookingStatus == domain.StatusCancelled {
+					disc := validateOnlinePendingToCancelled(
+						familyID, connectionID, *extIDPtr, existingBT,
+						nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+						dto.TransactionTime, dto.SettledTime, incomingMerchantPtr, rawDesc,
+						cardConflict || cardAmbig,
+					)
+					if len(disc) > 0 {
+						if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+							return nil, err
+						}
+						stats.TransactionsSkipped++
+						continue
+					}
 					if err := TransitionPendingToCancelled(ctx, tx, familyID, existingBT); err != nil {
 						return nil, fmt.Errorf("failed to cancel pending transaction %s: %w", existingBT.ID, err)
 					}
@@ -392,7 +372,19 @@ func IngestBatch(
 					continue
 				}
 
-				// Still pending, no state change
+				// Pending -> Pending: validate financial, currency/sign, card, and canonical merchant identity
+				// before treating the repeated event as a safe idempotent skip.
+				disc := validateOnlinePendingToPending(
+					familyID, connectionID, *extIDPtr, existingBT,
+					nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+					incomingMerchantPtr, rawDesc,
+					cardConflict || cardAmbig,
+				)
+				if len(disc) > 0 {
+					if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+						return nil, err
+					}
+				}
 				stats.TransactionsSkipped++
 				continue
 			} else if err != pgx.ErrNoRows {
@@ -406,16 +398,19 @@ func IngestBatch(
 			var existingAmountMinor, existingAccountMinor int64
 			var existingCur, existingAccCur string
 			var existingStatus string
+			var existingBTCardMask, existingCardPAN *string
 
 			err := tx.QueryRow(ctx, `
-				SELECT id, family_id, account_id, card_id, raw_payload_id,
-				       external_id, external_auth_id, fingerprint_hash, fingerprint_sequence,
-				       amount_minor, currency, account_amount_minor, account_currency,
-				       booking_status, operation_type, transaction_time, posted_time,
-				       merchant_name, raw_description, mcc, bank_category
-				FROM public.bank_transactions
-				WHERE family_id = $1 AND account_id = $2 AND external_auth_id = $3 AND booking_status = 'pending'
-				FOR UPDATE
+				SELECT bt.id, bt.family_id, bt.account_id, bt.card_id, bt.raw_payload_id,
+				       bt.external_id, bt.external_auth_id, bt.fingerprint_hash, bt.fingerprint_sequence,
+				       bt.amount_minor, bt.currency, bt.account_amount_minor, bt.account_currency,
+				       bt.booking_status, bt.operation_type, bt.transaction_time, bt.posted_time,
+				       bt.merchant_name, bt.raw_description, bt.mcc, bt.bank_category,
+				       bt.card_mask, c.masked_pan
+				FROM public.bank_transactions bt
+				LEFT JOIN public.cards c ON c.family_id = bt.family_id AND c.account_id = bt.account_id AND c.id = bt.card_id
+				WHERE bt.family_id = $1 AND bt.account_id = $2 AND bt.external_auth_id = $3 AND bt.booking_status = 'pending'
+				FOR UPDATE OF bt
 				LIMIT 1
 			`, familyID, accountID, *extAuthIDPtr).Scan(
 				&existingBT.ID, &existingBT.FamilyID, &existingBT.AccountID, &existingBT.CardID, &existingBT.RawPayloadID,
@@ -423,6 +418,7 @@ func IngestBatch(
 				&existingAmountMinor, &existingCur, &existingAccountMinor, &existingAccCur,
 				&existingStatus, &existingBT.OperationType, &existingBT.TransactionTime, &existingBT.PostedTime,
 				&existingBT.MerchantName, &existingBT.RawDescription, &existingBT.MCC, &existingBT.BankCategory,
+				&existingBTCardMask, &existingCardPAN,
 			)
 
 			if err == nil {
@@ -430,8 +426,32 @@ func IngestBatch(
 				existingBT.Amount = domain.MustNewMoney(existingAmountMinor, existingCur)
 				existingBT.AccountAmount = domain.MustNewMoney(existingAccountMinor, existingAccCur)
 				existingBT.BookingStatus = domain.BookingStatus(existingStatus)
+				authRef := *extAuthIDPtr
+				if extIDPtr != nil {
+					authRef = *extIDPtr
+				}
+
+				cardConflict, cardAmbig, err := evaluateOnlinePriority1Card(
+					ctx, tx, familyID, accountID, existingBT.CardID, cardID, existingBTCardMask, existingCardPAN, incomingCardMask,
+				)
+				if err != nil {
+					return nil, err
+				}
 
 				if bookingStatus == domain.StatusPosted {
+					disc := validateOnlinePendingToPosted(
+						familyID, connectionID, authRef, existingBT,
+						nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+						dto.TransactionTime, dto.SettledTime, incomingMerchantPtr, rawDesc, dto.MCC,
+						cardConflict || cardAmbig,
+					)
+					if len(disc) > 0 {
+						if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+							return nil, err
+						}
+						stats.TransactionsSkipped++
+						continue
+					}
 					settledTime := dto.TransactionTime
 					if dto.SettledTime != nil && !dto.SettledTime.IsZero() {
 						settledTime = *dto.SettledTime
@@ -448,6 +468,19 @@ func IngestBatch(
 					stats.TransactionsUpdated++
 					continue
 				} else if bookingStatus == domain.StatusCancelled {
+					disc := validateOnlinePendingToCancelled(
+						familyID, connectionID, authRef, existingBT,
+						nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+						dto.TransactionTime, dto.SettledTime, incomingMerchantPtr, rawDesc,
+						cardConflict || cardAmbig,
+					)
+					if len(disc) > 0 {
+						if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+							return nil, err
+						}
+						stats.TransactionsSkipped++
+						continue
+					}
 					if err := TransitionPendingToCancelled(ctx, tx, familyID, existingBT); err != nil {
 						return nil, fmt.Errorf("failed to cancel pending hold by auth id: %w", err)
 					}
@@ -455,6 +488,17 @@ func IngestBatch(
 					continue
 				}
 
+				disc := validateOnlinePendingToPending(
+					familyID, connectionID, authRef, existingBT,
+					nominalMinor, nominalCurrency, accountMinor, accountCurrency,
+					incomingMerchantPtr, rawDesc,
+					cardConflict || cardAmbig,
+				)
+				if len(disc) > 0 {
+					if err := persistOnlineDiscrepancies(ctx, tx, familyID, disc, stats); err != nil {
+						return nil, err
+					}
+				}
 				stats.TransactionsSkipped++
 				continue
 			} else if err != pgx.ErrNoRows {
@@ -1473,4 +1517,320 @@ func ComputeDiscrepancyIdempotencyHash(familyID, transactionID uuid.UUID, field,
 	writeLengthPrefixed(recordedValue)
 	writeLengthPrefixed(incomingValue)
 	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func newOnlineDiscrepancy(
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	txID uuid.UUID,
+	extID, field, recorded, incoming string,
+	now time.Time,
+) ReconciliationDiscrepancy {
+	return ReconciliationDiscrepancy{
+		FamilyID:          familyID,
+		BankConnectionID:  connectionID,
+		BankTransactionID: &txID,
+		ExternalID:        extID,
+		TransactionID:     txID,
+		Field:             field,
+		RecordedValue:     SanitizeDiscrepancyValue(recorded),
+		IncomingValue:     SanitizeDiscrepancyValue(incoming),
+		DetectedAt:        now,
+	}
+}
+
+func formatOptUUID(id *uuid.UUID) string {
+	if id == nil {
+		return ""
+	}
+	return id.String()
+}
+
+func evaluateOnlinePriority1Card(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID, accountID uuid.UUID,
+	existingCardID, incomingCardID *uuid.UUID,
+	existingBTMask, existingCardPAN, incomingCardMask *string,
+) (hardConflict bool, ambiguous bool, err error) {
+	if existingCardID == nil && incomingCardID == nil &&
+		existingBTMask == nil && existingCardPAN == nil && incomingCardMask == nil {
+		return false, false, nil
+	}
+
+	btCardInconsistent := false
+	var effectiveCandMask *string
+	btMaskTrim := ""
+	if existingBTMask != nil {
+		btMaskTrim = strings.TrimSpace(*existingBTMask)
+	}
+	cardPanTrim := ""
+	if existingCardPAN != nil {
+		cardPanTrim = strings.TrimSpace(*existingCardPAN)
+	}
+	if btMaskTrim != "" {
+		effectiveCandMask = existingBTMask
+		if cardPanTrim != "" {
+			okInternal, ambigInternal := domain.EvaluateCardMaskCompatibility(existingBTMask, existingCardPAN, false)
+			if !okInternal || ambigInternal {
+				btCardInconsistent = true
+			}
+		}
+	} else if cardPanTrim != "" {
+		effectiveCandMask = existingCardPAN
+	}
+
+	hardCardIDConflict := existingCardID != nil && incomingCardID != nil && *existingCardID != *incomingCardID
+	multiCardAccount, err := onlineAccountHasMultipleCards(ctx, tx, familyID, accountID, incomingCardMask)
+	if err != nil {
+		return false, false, err
+	}
+	cardOK, cardAmbig := domain.EvaluateCardMaskCompatibility(incomingCardMask, effectiveCandMask, multiCardAccount)
+	hardCardMaskConflict := !cardOK && !cardAmbig
+	oneSidedCardAmbig := multiCardAccount && ((existingCardID != nil) != (incomingCardID != nil))
+	return hardCardIDConflict || hardCardMaskConflict, cardAmbig || btCardInconsistent || oneSidedCardAmbig, nil
+}
+
+func collectOnlineTerminalDiscrepancies(
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	extID string,
+	existingBT domain.BankTransaction,
+	nominalMinor int64,
+	nominalCurrency string,
+	accountMinor int64,
+	accountCurrency string,
+	settledTime *time.Time,
+	incomingStatus domain.BookingStatus,
+	incomingMerchant *string,
+	incomingRawDesc string,
+	cardMismatch bool,
+) []ReconciliationDiscrepancy {
+	var disc []ReconciliationDiscrepancy
+	now := time.Now().UTC()
+	if existingBT.AccountAmount.AmountMinor() != accountMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	} else if existingBT.Amount.AmountMinor() != nominalMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_amount",
+			fmt.Sprintf("%d", existingBT.Amount.AmountMinor()), fmt.Sprintf("%d", nominalMinor), now))
+	}
+	if existingBT.AccountAmount.Currency() != accountCurrency {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "currency",
+			existingBT.AccountAmount.Currency(), accountCurrency, now))
+	} else if existingBT.Amount.Currency() != nominalCurrency {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_currency",
+			existingBT.Amount.Currency(), nominalCurrency, now))
+	}
+	if strings.TrimSpace(existingBT.RawDescription) != strings.TrimSpace(incomingRawDesc) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "description",
+			existingBT.RawDescription, incomingRawDesc, now))
+	}
+	if domain.CleanMerchantName(existingBT.MerchantName) != domain.CleanMerchantName(incomingMerchant) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "merchant_name",
+			domain.CleanMerchantName(existingBT.MerchantName), domain.CleanMerchantName(incomingMerchant), now))
+	}
+	if cardMismatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "card_identity",
+			formatOptUUID(existingBT.CardID), "conflicting_or_ambiguous_card", now))
+	}
+	if settledTime != nil && !settledTime.IsZero() && existingBT.PostedTime != nil && !existingBT.PostedTime.Equal(*settledTime) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "settled_time",
+			existingBT.PostedTime.Format(time.RFC3339), settledTime.Format(time.RFC3339), now))
+	}
+	if existingBT.BookingStatus != incomingStatus {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "booking_status",
+			string(existingBT.BookingStatus), string(incomingStatus), now))
+	}
+	return disc
+}
+
+func validateOnlinePendingToPosted(
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	extID string,
+	existingBT domain.BankTransaction,
+	nominalMinor int64,
+	nominalCurrency string,
+	accountMinor int64,
+	accountCurrency string,
+	txTime time.Time,
+	settledTime *time.Time,
+	incomingMerchant *string,
+	incomingRawDesc string,
+	incomingMCC *int,
+	cardMismatch bool,
+) []ReconciliationDiscrepancy {
+	var disc []ReconciliationDiscrepancy
+	now := time.Now().UTC()
+	if (existingBT.AccountAmount.AmountMinor() < 0 && accountMinor > 0) ||
+		(existingBT.AccountAmount.AmountMinor() > 0 && accountMinor < 0) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount_sign",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	}
+	if !strings.EqualFold(existingBT.AccountAmount.Currency(), accountCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "currency",
+			existingBT.AccountAmount.Currency(), accountCurrency, now))
+	} else if existingBT.Amount.Currency() != "" && nominalCurrency != "" &&
+		!strings.EqualFold(existingBT.Amount.Currency(), nominalCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_currency",
+			existingBT.Amount.Currency(), nominalCurrency, now))
+	}
+	if cardMismatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "card_identity",
+			formatOptUUID(existingBT.CardID), "conflicting_or_ambiguous_card", now))
+	}
+	if !domain.IsWithinLifecycleTimeWindow(existingBT.TransactionTime, txTime, settledTime, true) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "lifecycle_window",
+			existingBT.TransactionTime.UTC().Format(time.RFC3339), txTime.UTC().Format(time.RFC3339), now))
+	}
+	ev := domain.EvaluateMerchantMatch(incomingMerchant, incomingRawDesc, existingBT.MerchantName, existingBT.RawDescription)
+	if !ev.AutoSettleEligible || ev.Classification < domain.MerchantProbableMatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "merchant_name",
+			existingBT.RawDescription, incomingRawDesc, now))
+	}
+	amountExact := existingBT.AccountAmount.AmountMinor() == accountMinor &&
+		existingBT.Amount.AmountMinor() == nominalMinor &&
+		strings.EqualFold(existingBT.Amount.Currency(), nominalCurrency)
+	if ev.Classification == domain.MerchantProbableMatch && !amountExact {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	} else if !domain.IsSettlementAmountWithinBounds(
+		existingBT.AccountAmount.AmountMinor(), accountMinor, existingBT.AccountAmount.Currency(), accountCurrency,
+		existingBT.Amount.AmountMinor(), nominalMinor, existingBT.Amount.Currency(), nominalCurrency,
+		existingBT.MCC, incomingMCC,
+	) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	}
+	return disc
+}
+
+func validateOnlinePendingToCancelled(
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	extID string,
+	existingBT domain.BankTransaction,
+	nominalMinor int64,
+	nominalCurrency string,
+	accountMinor int64,
+	accountCurrency string,
+	txTime time.Time,
+	settledTime *time.Time,
+	incomingMerchant *string,
+	incomingRawDesc string,
+	cardMismatch bool,
+) []ReconciliationDiscrepancy {
+	var disc []ReconciliationDiscrepancy
+	now := time.Now().UTC()
+	if !strings.EqualFold(existingBT.AccountAmount.Currency(), accountCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "currency",
+			existingBT.AccountAmount.Currency(), accountCurrency, now))
+	} else if existingBT.Amount.Currency() != "" && nominalCurrency != "" &&
+		!strings.EqualFold(existingBT.Amount.Currency(), nominalCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_currency",
+			existingBT.Amount.Currency(), nominalCurrency, now))
+	}
+	if existingBT.AccountAmount.AmountMinor() != accountMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	} else if existingBT.Amount.AmountMinor() != nominalMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_amount",
+			fmt.Sprintf("%d", existingBT.Amount.AmountMinor()), fmt.Sprintf("%d", nominalMinor), now))
+	}
+	if cardMismatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "card_identity",
+			formatOptUUID(existingBT.CardID), "conflicting_or_ambiguous_card", now))
+	}
+	if !domain.IsWithinLifecycleTimeWindow(existingBT.TransactionTime, txTime, settledTime, false) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "lifecycle_window",
+			existingBT.TransactionTime.UTC().Format(time.RFC3339), txTime.UTC().Format(time.RFC3339), now))
+	}
+	ev := domain.EvaluateMerchantMatch(incomingMerchant, incomingRawDesc, existingBT.MerchantName, existingBT.RawDescription)
+	if !ev.AutoSettleEligible || ev.Classification < domain.MerchantProbableMatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "merchant_name",
+			existingBT.RawDescription, incomingRawDesc, now))
+	}
+	return disc
+}
+
+func validateOnlinePendingToPending(
+	familyID uuid.UUID,
+	connectionID *uuid.UUID,
+	extID string,
+	existingBT domain.BankTransaction,
+	nominalMinor int64,
+	nominalCurrency string,
+	accountMinor int64,
+	accountCurrency string,
+	incomingMerchant *string,
+	incomingRawDesc string,
+	cardMismatch bool,
+) []ReconciliationDiscrepancy {
+	var disc []ReconciliationDiscrepancy
+	now := time.Now().UTC()
+	if existingBT.AccountAmount.AmountMinor() != accountMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "amount",
+			fmt.Sprintf("%d", existingBT.AccountAmount.AmountMinor()), fmt.Sprintf("%d", accountMinor), now))
+	} else if existingBT.Amount.AmountMinor() != nominalMinor {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_amount",
+			fmt.Sprintf("%d", existingBT.Amount.AmountMinor()), fmt.Sprintf("%d", nominalMinor), now))
+	}
+	if !strings.EqualFold(existingBT.AccountAmount.Currency(), accountCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "currency",
+			existingBT.AccountAmount.Currency(), accountCurrency, now))
+	} else if existingBT.Amount.Currency() != "" && nominalCurrency != "" &&
+		!strings.EqualFold(existingBT.Amount.Currency(), nominalCurrency) {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "nominal_currency",
+			existingBT.Amount.Currency(), nominalCurrency, now))
+	}
+	if cardMismatch {
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, "card_identity",
+			formatOptUUID(existingBT.CardID), "conflicting_or_ambiguous_card", now))
+	}
+	compat, conflict := domain.EvaluateSameStatusDuplicateMerchant(incomingMerchant, incomingRawDesc, existingBT.MerchantName, existingBT.RawDescription, true)
+	if conflict || !compat {
+		field := "merchant_name"
+		recVal := domain.CleanMerchantName(existingBT.MerchantName)
+		incVal := domain.CleanMerchantName(incomingMerchant)
+		if recVal == incVal {
+			field = "description"
+			recVal = existingBT.RawDescription
+			incVal = incomingRawDesc
+		}
+		disc = append(disc, newOnlineDiscrepancy(familyID, connectionID, existingBT.ID, extID, field, recVal, incVal, now))
+	}
+	return disc
+}
+
+func persistOnlineDiscrepancies(
+	ctx context.Context,
+	tx pgx.Tx,
+	familyID uuid.UUID,
+	disc []ReconciliationDiscrepancy,
+	stats *SyncStats,
+) error {
+	if len(disc) == 0 {
+		return nil
+	}
+	for i := range disc {
+		hash := ComputeDiscrepancyIdempotencyHash(
+			familyID, *disc[i].BankTransactionID, disc[i].Field, disc[i].RecordedValue, disc[i].IncomingValue,
+		)
+		disc[i].IdempotencyHash = hash
+		_, err := tx.Exec(ctx, `
+			INSERT INTO public.reconciliation_discrepancies (
+				family_id, bank_connection_id, bank_transaction_id,
+				external_id, field, recorded_value, incoming_value,
+				idempotency_hash, detected_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (family_id, idempotency_hash) DO NOTHING
+		`, familyID, disc[i].BankConnectionID, disc[i].BankTransactionID, disc[i].ExternalID, disc[i].Field, disc[i].RecordedValue, disc[i].IncomingValue, hash, disc[i].DetectedAt)
+		if err != nil {
+			return fmt.Errorf("failed to persist reconciliation discrepancy: %w", err)
+		}
+	}
+	stats.DiscrepanciesDetected += len(disc)
+	stats.Discrepancies = append(stats.Discrepancies, disc...)
+	return nil
 }

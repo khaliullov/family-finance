@@ -215,6 +215,7 @@ func TestTransactionLifecycle_FullDatabaseTransitionMatrix(t *testing.T) {
 	txTime := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	// --- 1. Pending -> Pending (idempotent skip) ---
+	mccCoffee := 5814
 	currentTxs = []connector.CanonicalBankTransaction{
 		{
 			ExternalID:        "tx_mat_pending",
@@ -224,7 +225,9 @@ func TestTransactionLifecycle_FullDatabaseTransitionMatrix(t *testing.T) {
 			BookingStatus:     "pending",
 			OperationType:     "purchase",
 			TransactionTime:   txTime,
-			RawDescription:    "Coffee Hold",
+			MerchantName:      "Cofix",
+			RawDescription:    "Cofix Coffee",
+			MCC:               &mccCoffee,
 		},
 	}
 	stats1, err := svc.SyncConnection(ctx, familyID, connID, SyncOptions{})
@@ -256,7 +259,9 @@ func TestTransactionLifecycle_FullDatabaseTransitionMatrix(t *testing.T) {
 			OperationType:     "purchase",
 			TransactionTime:   txTime,
 			SettledTime:       &settledTime,
-			RawDescription:    "Coffee Hold Settled",
+			MerchantName:      "Cofix",
+			RawDescription:    "Cofix Coffee",
+			MCC:               &mccCoffee,
 		},
 	}
 	stats2, err := svc.SyncConnection(ctx, familyID, connID, SyncOptions{})
