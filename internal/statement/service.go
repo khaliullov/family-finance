@@ -1449,30 +1449,36 @@ func (s *Service) PromoteBatch(
 									row.AccountAmountMinor, row.AccountCurrency, row.RawDescription,
 								)
 								// Only auto-skip an incoming posted row when existing external_id is already posted
-								// with exact financial identity (account & operation amounts/currencies) AND verified
+								// with exact financial identity, compatible card/merchant identity, AND verified
 								// content identity (canonical fingerprint, posted alias, or legacy fallback).
 								safeToSkip = ex.isVerifiedPostedDuplicate(
 									row.AccountAmountMinor, row.AccountCurrency,
 									row.AmountMinor, row.Currency,
 									row.ImportFingerprint, legacyPendingFp,
 									row.MerchantName, row.RawDescription,
+									row.CardMask, multiCardAccount,
 								)
 							case "pending":
 								// An incoming pending hold can be safely skipped only when:
 								//   - existing is posted and verified as originating from this pending hold fingerprint, OR
-								//   - existing is pending with identical financial identity and identical fingerprint.
+								//   - existing is pending with identical financial/card/merchant/fingerprint identity.
 								// Any conflict (including existing cancelled or divergent pending details) fails closed.
 								if ex.bookingStatus == "posted" {
 									safeToSkip = ex.isVerifiedPendingReimportOfPosted(
 										row.AccountAmountMinor, row.AccountCurrency,
 										row.AmountMinor, row.Currency,
 										row.ImportFingerprint,
+										row.MerchantName, row.RawDescription,
+										row.CardMask, multiCardAccount,
 									)
 								} else if ex.bookingStatus == "pending" {
-									safeToSkip = ex.sameFinancialIdentity(
+									safeToSkip = ex.isVerifiedPendingDuplicate(
 										row.AccountAmountMinor, row.AccountCurrency,
 										row.AmountMinor, row.Currency,
-									) && ex.fingerprintHash == row.ImportFingerprint
+										row.ImportFingerprint,
+										row.MerchantName, row.RawDescription,
+										row.CardMask, multiCardAccount,
+									)
 								}
 							}
 							if !safeToSkip {

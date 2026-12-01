@@ -32,11 +32,16 @@ var merchantNoiseWords = map[string]struct{}{
 	"moscow": {}, "moskva": {}, "msk": {}, "spb": {}, "sankt": {}, "peterburg": {},
 	"rus": {}, "ru": {}, "rf": {}, "city": {}, "russia": {}, "rossiya": {},
 	// Channels & generic transaction verbs/boilerplate
-	"card": {}, "karta": {}, "kartoy": {}, "retail": {}, "pos": {}, "ecom": {}, "atm": {},
+	"card": {}, "karta": {}, "kartoy": {}, "karty": {}, "kartu": {}, "karte": {},
+	"retail": {}, "pos": {}, "ecom": {}, "atm": {},
 	"hold": {}, "auth": {}, "avtorizatsiya": {},
-	"payment": {}, "purchase": {}, "pay": {}, "online": {}, "oplata": {}, "pokupka": {}, "sbp": {},
+	"payment": {}, "purchase": {}, "pay": {}, "online": {}, "onlayn": {}, "oplata": {}, "pokupka": {}, "sbp": {},
+	"transfer": {}, "transfers": {}, "perevod": {}, "perevody": {}, "perechislenie": {}, "postuplenie": {},
+	"popolnenie": {}, "platezh": {}, "platezhi": {}, "vozvrat": {}, "refund": {}, "snyatie": {}, "komissiya": {},
 	"transaction": {}, "tranzaktsiya": {}, "operation": {}, "operatsiya": {},
 	"spisanie": {}, "zachislenie": {}, "unspecified": {},
+	// Russian generic prepositions used in payment narratives (never standalone brand identity)
+	"po": {}, "ot": {}, "na": {}, "iz": {}, "za": {}, "dlya": {},
 }
 
 // merchantCategoryWords are generic business category or product-line words.
@@ -54,7 +59,7 @@ var merchantCategoryWords = map[string]struct{}{
 	"delivery": {}, "dostavka": {},
 	"fuel": {}, "azs": {}, "gas": {}, "petrol": {},
 	"bakery": {}, "pekarnya": {},
-	"service": {}, "servis": {}, "services": {}, "uslugi": {},
+	"service": {}, "servis": {}, "services": {}, "uslugi": {}, "usluga": {}, "uslug": {},
 }
 
 func isMerchantStopWord(tok string) bool {
@@ -841,6 +846,20 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 				ev.Classification = MerchantAmbiguous
 				return ev
 			}
+			if allSharedNumeric {
+				// Purely numeric shared tokens (e.g. "12345", "36.6", "Pharmacy 36.6") cannot safely
+				// absorb unshared noise/category/comment suffixes or metadata differences ("12345 - Hotel",
+				// "36.6 - Card", "Pharmacy 36.6 - Card"): only exact identical numeric descriptions &
+				// identical cleaned merchant_name metadata qualify (ADV-71R4-001).
+				stAll := AllTokensExtract(stCombined)
+				candAll := AllTokensExtract(candCombined)
+				if !tokenSetsEqual(stAll, candAll) ||
+					CanonicalizeUnicodeForMatching(stCleanD) != CanonicalizeUnicodeForMatching(candCleanD) ||
+					CanonicalizeUnicodeForMatching(stCleanM) != CanonicalizeUnicodeForMatching(candCleanM) {
+					ev.Classification = MerchantAmbiguous
+					return ev
+				}
+			}
 			ev.AutoSettleEligible = true
 			if (len(stMerchantTokens) > 0 && len(candMerchantTokens) > 0 &&
 				CanonicalizeUnicodeForMatching(stCleanM) == CanonicalizeUnicodeForMatching(candCleanM)) ||
@@ -880,20 +899,32 @@ func EvaluateMerchantMatch(stMerchant *string, stRawDesc string, candMerchant *s
 	if len(stAll) == 0 && len(candAll) == 0 {
 		return MerchantMatchEvidence{Classification: MerchantAmbiguous}
 	}
-	if len(stAll) > 0 && len(stAll) == len(candAll) {
-		identical := true
-		for tok := range stAll {
-			if _, ok := candAll[tok]; !ok {
-				identical = false
-				break
-			}
-		}
-		if identical {
-			return MerchantMatchEvidence{Classification: MerchantAmbiguous}
-		}
+	if len(stAll) > 0 && tokenSetsEqual(stAll, candAll) {
+		return MerchantMatchEvidence{Classification: MerchantAmbiguous}
 	}
 
 	return MerchantMatchEvidence{Classification: MerchantContradictory}
+}
+
+func tokenSetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for tok := range a {
+		if _, ok := b[tok]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNonNumericSignificantToken(text string) bool {
+	for _, info := range ExtractSignificantTokenInfos(text) {
+		if !info.IsNumeric {
+			return true
+		}
+	}
+	return false
 }
 
 // ClassifyMerchantMatch evaluates whether staged row merchant/description matches
@@ -929,7 +960,7 @@ func sharedCSVPrefixHasSignificantIdentity(descA, descB string) bool {
 	}
 	for _, a := range candsA {
 		if _, ok := setB[a]; ok {
-			if len(TokenizeSignificantMerchant(a)) > 0 {
+			if hasNonNumericSignificantToken(a) {
 				return true
 			}
 		}

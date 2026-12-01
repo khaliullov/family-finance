@@ -729,13 +729,15 @@ func (ex *externalIDExistingTx) sameCurrenciesAndSign(accountAmountMinor int64, 
 }
 
 // isVerifiedPostedDuplicate reports whether an incoming posted row is an exact, semantically
-// justified duplicate of an existing posted bank_transaction (matching financial identity AND
-// content identity via canonical fingerprint, verified posted alias, or pre-000017 legacy fallback).
+// justified duplicate of an existing posted bank_transaction (matching financial identity,
+// compatible card identity, compatible merchant/description identity, AND content identity
+// via canonical fingerprint, verified posted alias, or pre-000017 legacy fallback).
 func (ex *externalIDExistingTx) isVerifiedPostedDuplicate(
 	accountAmountMinor int64, accountCurrency string,
 	amountMinor int64, currency string,
 	incomingFp, legacyPendingFp string,
 	incomingMerchant *string, incomingRawDesc string,
+	incomingCardMask *string, strictOneSidedCard bool,
 ) bool {
 	if ex.bookingStatus != "posted" {
 		return false
@@ -743,7 +745,12 @@ func (ex *externalIDExistingTx) isVerifiedPostedDuplicate(
 	if !ex.sameFinancialIdentity(accountAmountMinor, accountCurrency, amountMinor, currency) {
 		return false
 	}
-	if _, conflict := domain.EvaluateSameStatusDuplicateMerchant(incomingMerchant, incomingRawDesc, ex.merchantName, ex.rawDescription, true); conflict {
+	cardOK, cardAmbig := evaluateCardMaskCompatibility(incomingCardMask, ex.cardMask, strictOneSidedCard)
+	if !cardOK || cardAmbig {
+		return false
+	}
+	compat, conflict := domain.EvaluateSameStatusDuplicateMerchant(incomingMerchant, incomingRawDesc, ex.merchantName, ex.rawDescription, true)
+	if conflict || !compat {
 		return false
 	}
 	if ex.fingerprintHash == incomingFp || ex.hasVerifiedAlias {
@@ -755,18 +762,62 @@ func (ex *externalIDExistingTx) isVerifiedPostedDuplicate(
 	return false
 }
 
+// isVerifiedPendingDuplicate reports whether an incoming pending row is an exact, semantically
+// justified duplicate of an existing pending bank_transaction (matching financial identity,
+// compatible card identity, compatible merchant/description identity, AND canonical/alias
+// fingerprint identity) (ADV-71R4-003).
+func (ex *externalIDExistingTx) isVerifiedPendingDuplicate(
+	accountAmountMinor int64, accountCurrency string,
+	amountMinor int64, currency string,
+	incomingFp string,
+	incomingMerchant *string, incomingRawDesc string,
+	incomingCardMask *string, strictOneSidedCard bool,
+) bool {
+	if ex.bookingStatus != "pending" {
+		return false
+	}
+	if !ex.sameFinancialIdentity(accountAmountMinor, accountCurrency, amountMinor, currency) {
+		return false
+	}
+	if ex.fingerprintHash != incomingFp && !ex.hasVerifiedAlias {
+		return false
+	}
+	cardOK, cardAmbig := evaluateCardMaskCompatibility(incomingCardMask, ex.cardMask, strictOneSidedCard)
+	if !cardOK || cardAmbig {
+		return false
+	}
+	compat, conflict := domain.EvaluateSameStatusDuplicateMerchant(incomingMerchant, incomingRawDesc, ex.merchantName, ex.rawDescription, true)
+	return compat && !conflict
+}
+
 // isVerifiedPendingReimportOfPosted reports whether an incoming pending row is a verified
 // re-import of the original authorization hold for an already-settled posted transaction.
 func (ex *externalIDExistingTx) isVerifiedPendingReimportOfPosted(
 	accountAmountMinor int64, accountCurrency string,
 	amountMinor int64, currency string,
 	incomingFp string,
+	incomingMerchant *string, incomingRawDesc string,
+	incomingCardMask *string, strictOneSidedCard bool,
 ) bool {
 	if ex.bookingStatus != "posted" {
 		return false
 	}
 	if !ex.sameCurrenciesAndSign(accountAmountMinor, accountCurrency, currency) {
 		return false
+	}
+	cardOK, cardAmbig := evaluateCardMaskCompatibility(incomingCardMask, ex.cardMask, strictOneSidedCard)
+	if !cardOK || cardAmbig {
+		return false
+	}
+	ev := EvaluateMerchantMatch(incomingMerchant, incomingRawDesc, ex.merchantName, ex.rawDescription)
+	if ev.Classification == MerchantContradictory || ev.HasConflictingTokens {
+		return false
+	}
+	if !ev.AutoSettleEligible || ev.Classification < MerchantProbableMatch {
+		if CanonicalizeDescription(incomingRawDesc) != CanonicalizeDescription(ex.rawDescription) ||
+			CleanMerchantName(incomingMerchant) != CleanMerchantName(ex.merchantName) {
+			return false
+		}
 	}
 	// Exact original pending fingerprint (canonical on settled tx or initial_pending alias)
 	// safely handles settlement FX/tip amount adjustments without dropping unrelated rows.
@@ -869,6 +920,7 @@ func MatchStagedRows(
 							st.AmountMinor, st.Currency,
 							fp, legacyPendingFp,
 							st.MerchantName, st.RawDescription,
+							st.CardMask, multiCardAccount,
 						) {
 							claimedExistingIDs[existingID] = true
 							st.DuplicateStatus = DuplicateStatusConfirmed
@@ -877,7 +929,7 @@ func MatchStagedRows(
 							staged[i] = st
 							continue
 						}
-						// Financially or content-distinct posted row colliding on external_id -> manual review (fail closed).
+						// Financially, card-, or merchant-distinct posted row colliding on external_id -> manual review (fail closed).
 						st.DuplicateStatus = DuplicateStatusPotential
 						st.ResolutionAction = ResolutionActionPending
 						st.MatchedExistingTxID = nil
@@ -888,6 +940,8 @@ func MatchStagedRows(
 							st.AccountAmountMinor, st.AccountCurrency,
 							st.AmountMinor, st.Currency,
 							fp,
+							st.MerchantName, st.RawDescription,
+							st.CardMask, multiCardAccount,
 						) {
 							claimedExistingIDs[existingID] = true
 							st.DuplicateStatus = DuplicateStatusConfirmed
@@ -896,7 +950,7 @@ func MatchStagedRows(
 							staged[i] = st
 							continue
 						}
-						// Pending row with unverified fingerprint/currency against posted external_id -> manual review.
+						// Pending row with unverified fingerprint/currency/merchant against posted external_id -> manual review.
 						st.DuplicateStatus = DuplicateStatusPotential
 						st.ResolutionAction = ResolutionActionPending
 						st.MatchedExistingTxID = nil
@@ -949,11 +1003,16 @@ func MatchStagedRows(
 						continue
 					} else if st.BookingStatus == "pending" {
 						// Pending-to-pending with matching external_id:
-						// - Unclaimed + identical financial identity + identical fingerprint -> confirmed duplicate hold re-import.
-						// - Changed fingerprint/amount/currency or already claimed -> manual review (fail closed).
+						// - Unclaimed + identical financial/fingerprint/card/merchant identity -> confirmed duplicate hold re-import.
+						// - Changed fingerprint/merchant/card/amount/currency or already claimed -> manual review (fail closed).
 						if !claimedExistingIDs[existingID] &&
-							ex.sameFinancialIdentity(st.AccountAmountMinor, st.AccountCurrency, st.AmountMinor, st.Currency) &&
-							ex.fingerprintHash == fp {
+							ex.isVerifiedPendingDuplicate(
+								st.AccountAmountMinor, st.AccountCurrency,
+								st.AmountMinor, st.Currency,
+								fp,
+								st.MerchantName, st.RawDescription,
+								st.CardMask, multiCardAccount,
+							) {
 							claimedExistingIDs[existingID] = true
 							st.DuplicateStatus = DuplicateStatusConfirmed
 							st.ResolutionAction = ResolutionActionSkipDuplicate
@@ -968,17 +1027,21 @@ func MatchStagedRows(
 						continue
 					}
 				case "cancelled":
-					// Only auto-skip when the incoming row is also cancelled with matching financial identity.
-					// An incoming posted or pending row (or financially distinct cancelled row) sharing an
-					// external_id with an already-cancelled transaction must fail closed into manual review.
+					// Only auto-skip when the incoming row is also cancelled with matching financial, card,
+					// and merchant identity. An incoming posted or pending row (or conflicting cancelled row)
+					// sharing an external_id with an already-cancelled transaction must fail closed into manual review.
 					if st.BookingStatus == "cancelled" &&
 						ex.sameFinancialIdentity(st.AccountAmountMinor, st.AccountCurrency, st.AmountMinor, st.Currency) {
-						claimedExistingIDs[existingID] = true
-						st.DuplicateStatus = DuplicateStatusConfirmed
-						st.ResolutionAction = ResolutionActionSkipCancelled
-						st.MatchedExistingTxID = &existingID
-						staged[i] = st
-						continue
+						cardOK, cardAmbig := evaluateCardMaskCompatibility(st.CardMask, ex.cardMask, multiCardAccount)
+						compat, conflict := domain.EvaluateSameStatusDuplicateMerchant(st.MerchantName, st.RawDescription, ex.merchantName, ex.rawDescription, true)
+						if cardOK && !cardAmbig && compat && !conflict {
+							claimedExistingIDs[existingID] = true
+							st.DuplicateStatus = DuplicateStatusConfirmed
+							st.ResolutionAction = ResolutionActionSkipCancelled
+							st.MatchedExistingTxID = &existingID
+							staged[i] = st
+							continue
+						}
 					}
 					st.DuplicateStatus = DuplicateStatusPotential
 					st.ResolutionAction = ResolutionActionPending
