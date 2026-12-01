@@ -414,7 +414,7 @@ func TestStage71_EndToEnd_OnlineAndCSV_BidirectionalInteroperability_PG16(t *tes
 							"debitingTime": {"milliseconds": 1776758400000},
 							"status": "OK",
 							"type": "Debit",
-							"description": "Pharmacy 36.6"
+							"description": "Rigla Pharmacy"
 						},
 						{
 							"id": "op_bidir_2_new",
@@ -494,10 +494,10 @@ func TestStage71_EndToEnd_OnlineAndCSV_BidirectionalInteroperability_PG16(t *tes
 			t.Fatal(err)
 		}
 
-		// Step 1: CSV imports "-720.00 Pharmacy 36.6 - Receipt 42"
+		// Step 1: CSV imports "-720.00 Rigla Pharmacy - Receipt 42"
 		csvFirst := strings.Join([]string{
 			`"Имя счёта";"Дата операции";"Дата платежа";"Номер карты";"Статус";"Сумма операции";"Валюта операции";"Сумма платежа";"Валюта платежа";"Кэшбэк";"Категория";"MCC";"Описание";"Сообщение"`,
-			`"T-Bank Black";"20.04.2026 10:15:30";"21.04.2026";"*1234";"OK";"-720.00";"RUB";"-720.00";"RUB";"0";"Аптеки";"5912";"Pharmacy 36.6";"Receipt 42"`,
+			`"T-Bank Black";"20.04.2026 10:15:30";"21.04.2026";"*1234";"OK";"-720.00";"RUB";"-720.00";"RUB";"0";"Аптеки";"5912";"Rigla Pharmacy";"Receipt 42"`,
 		}, "\n")
 		batch, err := stmtSvc.UploadAndStage(ctx, familyID, userID, accountID, "first.csv", bytes.NewReader([]byte(csvFirst)), int64(len(csvFirst)), nil)
 		if err != nil {
@@ -511,7 +511,7 @@ func TestStage71_EndToEnd_OnlineAndCSV_BidirectionalInteroperability_PG16(t *tes
 			t.Fatalf("PromoteBatch CSV failed: res=%+v err=%v", promRes, err)
 		}
 
-		// Step 2: Online Sync overlaps Pharmacy 36.6 and brings 1 genuinely new op (Bakery Fresh)
+		// Step 2: Online Sync overlaps Rigla Pharmacy and brings 1 genuinely new op (Bakery Fresh)
 		syncStats, err := txSvc.SyncConnection(ctx, familyID, connID, transaction.SyncOptions{LookbackDays: 30})
 		if err != nil {
 			t.Fatalf("Online SyncConnection after CSV failed: %v", err)

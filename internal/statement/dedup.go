@@ -215,10 +215,12 @@ type fingerprintMatchRow struct {
 	externalID         *string
 	bookingStatus      string
 	accountAmountMinor int64
+	merchantName       *string
 	rawDescription     string
 	transactionTime    time.Time
 	matchedCanonical   bool
 	matchedManualAlias bool
+	matchedAmbiguous   bool
 }
 
 // externalIDsConflict reports whether two optional external IDs are both non-empty and unequal.
@@ -249,6 +251,53 @@ func filterConflictingExternalIDs(matches []fingerprintMatchRow, incomingExterna
 	return out
 }
 
+// filterValidFingerprintMatches removes claimed IDs, conflicting external IDs, >2s same-status
+// clearing-date collisions, and canonically contradictory merchants colliding on generic " - "
+// prefix aliases (ADV-71R3-002). Non-contradictory ambiguous matches remain flagged via matchedAmbiguous
+// so callers fail closed to manual review rather than silently skipping duplicates.
+func filterValidFingerprintMatches(
+	allMatched []fingerprintMatchRow,
+	bookingStatus string,
+	txTime time.Time,
+	merchantName *string,
+	rawDescription string,
+	incomingExternalID *string,
+	claimed map[uuid.UUID]bool,
+) []fingerprintMatchRow {
+	rawMatched := filterConflictingExternalIDs(allMatched, incomingExternalID, claimed)
+	var valid []fingerprintMatchRow
+	for _, m := range rawMatched {
+		if m.matchedManualAlias {
+			// Explicit user manual_alias links are never dropped by heuristic merchant filters;
+			// Priority 2 always routes matchedManualAlias rows to manual review (Pending, nil match).
+			valid = append(valid, m)
+			continue
+		}
+		if m.bookingStatus == bookingStatus && domain.AbsDuration(m.transactionTime, txTime) > 2*time.Second {
+			continue
+		}
+		if m.bookingStatus == bookingStatus {
+			compat, conflict := domain.EvaluateSameStatusDuplicateMerchant(merchantName, rawDescription, m.merchantName, m.rawDescription, true)
+			if conflict {
+				continue
+			}
+			if !compat {
+				m.matchedAmbiguous = true
+			}
+		} else {
+			ev := EvaluateMerchantMatch(merchantName, rawDescription, m.merchantName, m.rawDescription)
+			if ev.Classification == MerchantContradictory || ev.HasConflictingTokens {
+				continue
+			}
+			if !ev.AutoSettleEligible || ev.Classification < MerchantProbableMatch {
+				m.matchedAmbiguous = true
+			}
+		}
+		valid = append(valid, m)
+	}
+	return valid
+}
+
 // queryFingerprintMatches returns every distinct existing bank_transaction in (familyID, accountID)
 // that validly matches the incoming staged transaction's fingerprint under lifecycle-aware alias rules.
 // A single bank_transaction is guaranteed to appear at most once even if both canonical and alias match.
@@ -269,7 +318,7 @@ func queryFingerprintMatches(
 
 	if incomingStatus == "pending" {
 		rows, err = tx.Query(ctx, `
-			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.raw_description, bt.transaction_time,
+			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.merchant_name, bt.raw_description, bt.transaction_time,
 			       (bt.fingerprint_hash = ANY($3)) AS matched_canonical,
 			       EXISTS (
 			           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa_m
@@ -301,7 +350,7 @@ func queryFingerprintMatches(
 		// incoming posted settlement), OR strict pre-000017 legacy fallback ONLY when bt
 		// is posted, exact amount matches, AND no settled_posted alias exists on bt.
 		rows, err = tx.Query(ctx, `
-			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.raw_description, bt.transaction_time,
+			SELECT bt.id, bt.external_id, bt.booking_status, bt.account_amount_minor, bt.merchant_name, bt.raw_description, bt.transaction_time,
 			       (bt.fingerprint_hash = ANY($3)) AS matched_canonical,
 			       EXISTS (
 			           SELECT 1 FROM public.bank_transaction_fingerprint_aliases fa_m
@@ -357,6 +406,7 @@ func queryFingerprintMatches(
 			&m.externalID,
 			&m.bookingStatus,
 			&m.accountAmountMinor,
+			&m.merchantName,
 			&m.rawDescription,
 			&m.transactionTime,
 			&m.matchedCanonical,
@@ -373,24 +423,25 @@ func queryFingerprintMatches(
 }
 
 // isHomogeneousMultiplicity reports whether multiple matched transactions are strictly identical
-// multiplicity siblings (same status, amount, canonical description, transaction time, and canonical/alias origin)
-// with no manual alias collision. Heterogeneous collisions (e.g., canonical fingerprint colliding with another
-// transaction's settled_posted or manual alias) return false and must fail closed into manual review.
+// multiplicity siblings (same status, amount, merchant name, canonical description, transaction time, and canonical/alias origin)
+// with no manual alias or ambiguous merchant collision.
 func isHomogeneousMultiplicity(matches []fingerprintMatchRow) bool {
 	if len(matches) <= 1 {
-		return true
+		return !matches[0].matchedAmbiguous && !matches[0].matchedManualAlias
 	}
 	base := matches[0]
 	baseDesc := CanonicalizeDescription(base.rawDescription)
-	if base.matchedManualAlias {
+	baseMerch := CleanMerchantName(base.merchantName)
+	if base.matchedManualAlias || base.matchedAmbiguous {
 		return false
 	}
 	for _, m := range matches[1:] {
-		if m.matchedManualAlias {
+		if m.matchedManualAlias || m.matchedAmbiguous {
 			return false
 		}
 		if m.bookingStatus != base.bookingStatus ||
 			m.accountAmountMinor != base.accountAmountMinor ||
+			CleanMerchantName(m.merchantName) != baseMerch ||
 			CanonicalizeDescription(m.rawDescription) != baseDesc ||
 			!m.transactionTime.UTC().Equal(base.transactionTime.UTC()) ||
 			m.matchedCanonical != base.matchedCanonical {
@@ -684,11 +735,15 @@ func (ex *externalIDExistingTx) isVerifiedPostedDuplicate(
 	accountAmountMinor int64, accountCurrency string,
 	amountMinor int64, currency string,
 	incomingFp, legacyPendingFp string,
+	incomingMerchant *string, incomingRawDesc string,
 ) bool {
 	if ex.bookingStatus != "posted" {
 		return false
 	}
 	if !ex.sameFinancialIdentity(accountAmountMinor, accountCurrency, amountMinor, currency) {
+		return false
+	}
+	if _, conflict := domain.EvaluateSameStatusDuplicateMerchant(incomingMerchant, incomingRawDesc, ex.merchantName, ex.rawDescription, true); conflict {
 		return false
 	}
 	if ex.fingerprintHash == incomingFp || ex.hasVerifiedAlias {
@@ -813,6 +868,7 @@ func MatchStagedRows(
 							st.AccountAmountMinor, st.AccountCurrency,
 							st.AmountMinor, st.Currency,
 							fp, legacyPendingFp,
+							st.MerchantName, st.RawDescription,
 						) {
 							claimedExistingIDs[existingID] = true
 							st.DuplicateStatus = DuplicateStatusConfirmed
@@ -1093,21 +1149,18 @@ func MatchStagedRows(
 			return nil, fmt.Errorf("failed to query fingerprint multiplicity: %w", err)
 		}
 
-		// Exclude already-claimed transactions, external_id conflicts, and false same-status
-		// fingerprint collisions where two distinct transactions (>2s apart) shared a clearing date.
-		rawMatched := filterConflictingExternalIDs(allMatchedTxs, st.SourceExternalID, claimedExistingIDs)
-		var matchedTxs []fingerprintMatchRow
-		for _, m := range rawMatched {
-			if m.bookingStatus == st.BookingStatus && !m.matchedManualAlias && domain.AbsDuration(m.transactionTime, st.TransactionTime) > 2*time.Second {
-				continue
-			}
-			matchedTxs = append(matchedTxs, m)
-		}
+		// Exclude already-claimed transactions, external_id conflicts, false same-status
+		// fingerprint collisions (>2s apart), and contradictory merchants colliding on generic
+		// " - " prefix aliases (ADV-71R3-002).
+		matchedTxs := filterValidFingerprintMatches(
+			allMatchedTxs, st.BookingStatus, st.TransactionTime, st.MerchantName, st.RawDescription,
+			st.SourceExternalID, claimedExistingIDs,
+		)
 
 		if len(matchedTxs) > 0 {
 			if len(matchedTxs) == 1 {
-				// Manual aliases NEVER silently suppress an incoming transaction without explicit review.
-				if matchedTxs[0].matchedManualAlias {
+				// Manual aliases or ambiguous merchants NEVER silently suppress an incoming transaction without review.
+				if matchedTxs[0].matchedManualAlias || matchedTxs[0].matchedAmbiguous {
 					st.DuplicateStatus = DuplicateStatusPotential
 					st.ResolutionAction = ResolutionActionPending
 					st.MatchedExistingTxID = nil
@@ -1125,9 +1178,10 @@ func MatchStagedRows(
 			}
 
 			// Count remaining non-cancelled rows in this batch from index i onward that share fp,
-			// match status/amount/currency/description, fall within the strict ±2s TransactionTime
+			// match status/amount/currency/merchant/description, fall within the strict ±2s TransactionTime
 			// window (ADV-71R1-002), and do not conflict with matchedTxs' external_id identity.
 			canonStDesc := CanonicalizeDescription(st.RawDescription)
+			normStMerch := CleanMerchantName(st.MerchantName)
 			normStStatus := strings.ToLower(strings.TrimSpace(st.BookingStatus))
 			normStCur := strings.ToUpper(strings.TrimSpace(st.AccountCurrency))
 			remainingCompatibleInBatch := 0
@@ -1141,6 +1195,7 @@ func MatchStagedRows(
 				if strings.ToLower(strings.TrimSpace(rows[j].BookingStatus)) != normStStatus ||
 					rows[j].AccountAmountMinor != st.AccountAmountMinor ||
 					strings.ToUpper(strings.TrimSpace(rows[j].AccountCurrency)) != normStCur ||
+					CleanMerchantName(rows[j].MerchantName) != normStMerch ||
 					CanonicalizeDescription(rows[j].RawDescription) != canonStDesc ||
 					domain.AbsDuration(rows[j].TransactionTime, st.TransactionTime) > 2*time.Second {
 					continue
@@ -1291,7 +1346,7 @@ func MatchStagedRows(
 		txRefTime := st.TransactionTime.UTC()
 
 		fRows, err := tx.Query(ctx, `
-			SELECT id, external_id, raw_description, transaction_time, posted_time
+			SELECT id, external_id, merchant_name, raw_description, transaction_time, posted_time
 			FROM public.bank_transactions
 			WHERE family_id = $1
 			  AND account_id = $2
@@ -1305,17 +1360,18 @@ func MatchStagedRows(
 			return nil, fmt.Errorf("failed to query fuzzy duplicate candidates for row %d: %w", r.RowIndex, err)
 		}
 		type fuzzyCandidate struct {
-			id         uuid.UUID
-			extID      *string
-			rawDesc    string
-			txTime     time.Time
-			postedTime *time.Time
-			txDiff     time.Duration
+			id           uuid.UUID
+			extID        *string
+			merchantName *string
+			rawDesc      string
+			txTime       time.Time
+			postedTime   *time.Time
+			txDiff       time.Duration
 		}
 		var eligible []fuzzyCandidate
 		for fRows.Next() {
 			var cand fuzzyCandidate
-			if err := fRows.Scan(&cand.id, &cand.extID, &cand.rawDesc, &cand.txTime, &cand.postedTime); err != nil {
+			if err := fRows.Scan(&cand.id, &cand.extID, &cand.merchantName, &cand.rawDesc, &cand.txTime, &cand.postedTime); err != nil {
 				fRows.Close()
 				return nil, fmt.Errorf("failed to scan fuzzy duplicate candidate for row %d: %w", r.RowIndex, err)
 			}
@@ -1333,12 +1389,13 @@ func MatchStagedRows(
 		}
 		fRows.Close()
 
-		// Pass 1: Cross-source exact TransactionTime (±2s) + comment-stripped description match.
-		// PostedTime/SettledTime proximity alone is NEVER treated as exact identity (ADV-71-001),
-		// and ties require strict exactness ranking or homogeneous multiplicity parity (ADV-71-003).
+		// Pass 1: Cross-source exact TransactionTime (±2s) + canonical merchant compatibility check.
+		// DescriptionsMatchCrossSource alone is NEVER enough to bypass contradictory merchants or
+		// generic stopword prefixes (ADV-71R3-002).
 		var pass1 []fuzzyCandidate
 		for _, cand := range eligible {
-			if !domain.DescriptionsMatchCrossSource(cand.rawDesc, st.RawDescription) {
+			merchOK, _ := domain.EvaluateSameStatusDuplicateMerchant(st.MerchantName, st.RawDescription, cand.merchantName, cand.rawDesc, true)
+			if !merchOK {
 				continue
 			}
 			if cand.txDiff <= 2*time.Second {
@@ -1364,8 +1421,9 @@ func MatchStagedRows(
 			if len(bestTier) > 1 {
 				homogeneous := true
 				firstDesc := domain.CanonicalizeDescription(bestTier[0].rawDesc)
+				firstMerch := CleanMerchantName(bestTier[0].merchantName)
 				for _, cand := range bestTier[1:] {
-					if domain.CanonicalizeDescription(cand.rawDesc) != firstDesc {
+					if domain.CanonicalizeDescription(cand.rawDesc) != firstDesc || CleanMerchantName(cand.merchantName) != firstMerch {
 						homogeneous = false
 						break
 					}
@@ -1387,7 +1445,7 @@ func MatchStagedRows(
 						if domain.AbsDuration(rr.TransactionTime, st.TransactionTime) > 2*time.Second {
 							continue
 						}
-						if !domain.DescriptionsMatchCrossSource(rr.RawDescription, st.RawDescription) {
+						if rrCompat, _ := domain.EvaluateSameStatusDuplicateMerchant(rr.MerchantName, rr.RawDescription, st.MerchantName, st.RawDescription, true); !rrCompat {
 							continue
 						}
 						if externalIDsConflict(bestTier[0].extID, rr.SourceExternalID) {
@@ -1412,9 +1470,13 @@ func MatchStagedRows(
 			}
 		}
 		// Pass 2: Remaining fuzzy candidates within ±3d (different description, or cross-source external-ID row) require explicit user review.
-		// Identical descriptions with no external_id at distinct timestamps (>2s apart) remain legitimate independent purchases.
+		// Identical descriptions with no external_id at distinct timestamps (>2s apart) remain legitimate independent purchases,
+		// and canonically contradictory merchants are never linked as duplicates.
 		if st.MatchedExistingTxID == nil {
 			for _, cand := range eligible {
+				if EvaluateMerchantMatch(st.MerchantName, st.RawDescription, cand.merchantName, cand.rawDesc).Classification == MerchantContradictory {
+					continue
+				}
 				isDifferentDesc := domain.CanonicalizeDescription(cand.rawDesc) != domain.CanonicalizeDescription(st.RawDescription)
 				isCrossSourceExternal := cand.extID != nil && st.SourceExternalID == nil
 				if !isDifferentDesc && !isCrossSourceExternal {

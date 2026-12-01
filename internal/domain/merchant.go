@@ -35,6 +35,8 @@ var merchantNoiseWords = map[string]struct{}{
 	"card": {}, "karta": {}, "kartoy": {}, "retail": {}, "pos": {}, "ecom": {}, "atm": {},
 	"hold": {}, "auth": {}, "avtorizatsiya": {},
 	"payment": {}, "purchase": {}, "pay": {}, "online": {}, "oplata": {}, "pokupka": {}, "sbp": {},
+	"transaction": {}, "tranzaktsiya": {}, "operation": {}, "operatsiya": {},
+	"spisanie": {}, "zachislenie": {}, "unspecified": {},
 }
 
 // merchantCategoryWords are generic business category or product-line words.
@@ -913,6 +915,84 @@ func CheckMerchantCompatibility(stMerchant *string, stRawDesc string, candMercha
 	default:
 		return false, false
 	}
+}
+
+func sharedCSVPrefixHasSignificantIdentity(descA, descB string) bool {
+	candsA := SplitCSVDescriptionCandidates(descA)
+	candsB := SplitCSVDescriptionCandidates(descB)
+	if len(candsA) == 0 || len(candsB) == 0 {
+		return false
+	}
+	setB := make(map[string]struct{}, len(candsB))
+	for _, c := range candsB {
+		setB[c] = struct{}{}
+	}
+	for _, a := range candsA {
+		if _, ok := setB[a]; ok {
+			if len(TokenizeSignificantMerchant(a)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SameStatusMerchantNamesCompatible enforces that optional merchant_name metadata across two
+// same-status transactions never pairs a transaction carrying unshared significant merchant_name
+// metadata with a row lacking it or carrying a different merchant.
+func SameStatusMerchantNamesCompatible(a, b *string) bool {
+	ca := CleanMerchantName(a)
+	cb := CleanMerchantName(b)
+	tokA := TokenizeSignificantMerchant(ca)
+	tokB := TokenizeSignificantMerchant(cb)
+	if len(tokA) == 0 && len(tokB) == 0 {
+		return ca == cb
+	}
+	if len(tokA) == 0 || len(tokB) == 0 {
+		return false
+	}
+	mEv := EvaluateMerchantMatch(a, "", b, "")
+	return mEv.AutoSettleEligible && mEv.Classification >= MerchantNormalizedMatch
+}
+
+// EvaluateSameStatusDuplicateMerchant enforces canonical merchant identity compatibility for
+// same-status duplicate detection across both CSV deduplication and online ingestion.
+//   - Rejects MerchantContradictory and HasConflictingTokens unconditionally (never overridden by aliases or suffixes).
+//   - Restricts CSV " - " comment-suffix bridging to compatible merchant_name parity where the shared
+//     prefix itself contains non-stopword merchant identity.
+//   - Permits exact duplicate suppression on identical canonical descriptions & clean merchant names
+//     only when no contradiction or conflict exists.
+func EvaluateSameStatusDuplicateMerchant(
+	incomingMerchant *string,
+	incomingRawDesc string,
+	existingMerchant *string,
+	existingRawDesc string,
+	allowCommentBridge bool,
+) (compatible bool, isContradictory bool) {
+	ev := EvaluateMerchantMatch(incomingMerchant, incomingRawDesc, existingMerchant, existingRawDesc)
+	if ev.Classification == MerchantContradictory || ev.HasConflictingTokens {
+		return false, true
+	}
+
+	if ev.AutoSettleEligible && ev.Classification >= MerchantProbableMatch {
+		if !SameStatusMerchantNamesCompatible(incomingMerchant, existingMerchant) {
+			return false, true
+		}
+		if CanonicalizeDescription(incomingRawDesc) != CanonicalizeDescription(existingRawDesc) &&
+			DescriptionsMatchCrossSource(existingRawDesc, incomingRawDesc) {
+			if !allowCommentBridge || !sharedCSVPrefixHasSignificantIdentity(existingRawDesc, incomingRawDesc) {
+				return false, true
+			}
+		}
+		return true, false
+	}
+
+	if CanonicalizeDescription(incomingRawDesc) == CanonicalizeDescription(existingRawDesc) &&
+		CleanMerchantName(incomingMerchant) == CleanMerchantName(existingMerchant) {
+		return true, false
+	}
+
+	return false, false
 }
 
 // SettlementDecision encodes the explicit fail-closed outcome for pending settlement

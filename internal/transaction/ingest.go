@@ -1006,15 +1006,12 @@ func resolveCrossSourceMatch(
 			continue
 		}
 
-		sameStatusCommentBridge := c.bt.BookingStatus == bookingStatus &&
-			c.amountExact &&
-			descCrossMatch &&
-			!ev.HasConflictingTokens &&
-			sameStatusMerchantNamesCompatible(c.bt.MerchantName, incomingMerchantPtr)
-
-		sameStatusCompatibleMerchant := (ev.AutoSettleEligible && ev.Classification >= domain.MerchantProbableMatch) ||
-			sameStatusCommentBridge ||
-			(c.matchedByHash && ev.Classification != domain.MerchantContradictory && !ev.HasConflictingTokens)
+		sameStatusBridgeAllowed := c.bt.BookingStatus == bookingStatus && c.amountExact
+		sameStatusCompatibleMerchant, _ := domain.EvaluateSameStatusDuplicateMerchant(
+			incomingMerchantPtr, rawDesc,
+			c.bt.MerchantName, c.bt.RawDescription,
+			sameStatusBridgeAllowed,
+		)
 		if !sameStatusCompatibleMerchant {
 			continue
 		}
@@ -1131,7 +1128,7 @@ func resolveCrossSourceMatch(
 				}
 				remainingCompatible := countRemainingCompatibleOnline(
 					remainingBatch, accountMap, accountID, bookingStatus,
-					accountMinor, accountCurrency, dto.TransactionTime, rawDesc, first.ExternalID,
+					accountMinor, accountCurrency, dto.TransactionTime, rawDesc, first.MerchantName, first.ExternalID,
 				)
 				if !homogeneous || remainingCompatible < len(bestTier) {
 					if err := recordDiscrepancy(
@@ -1356,24 +1353,6 @@ func onlineAccountHasMultipleCards(
 	return len(masks) >= 2, nil
 }
 
-// sameStatusMerchantNamesCompatible enforces that the CSV " - " comment-suffix bridge on exact
-// same-status duplicates never pairs a transaction carrying unshared significant merchant_name
-// metadata with a row lacking it or carrying a different merchant.
-func sameStatusMerchantNamesCompatible(a, b *string) bool {
-	ca := domain.CleanMerchantName(a)
-	cb := domain.CleanMerchantName(b)
-	tokA := domain.TokenizeSignificantMerchant(ca)
-	tokB := domain.TokenizeSignificantMerchant(cb)
-	if len(tokA) == 0 && len(tokB) == 0 {
-		return ca == cb
-	}
-	if len(tokA) == 0 || len(tokB) == 0 {
-		return false
-	}
-	mEv := domain.EvaluateMerchantMatch(a, "", b, "")
-	return mEv.AutoSettleEligible && mEv.Classification >= domain.MerchantNormalizedMatch
-}
-
 func countRemainingCompatibleOnline(
 	remainingBatch []connector.CanonicalBankTransaction,
 	accountMap map[string]uuid.UUID,
@@ -1383,6 +1362,7 @@ func countRemainingCompatibleOnline(
 	accountCurrency string,
 	txTime time.Time,
 	rawDesc string,
+	merchantName *string,
 	existingExtID *string,
 ) int {
 	count := 0
@@ -1420,7 +1400,11 @@ func countRemainingCompatibleOnline(
 		if remDesc == "" {
 			remDesc = "UNSPECIFIED"
 		}
-		if !domain.DescriptionsMatchCrossSource(remDesc, rawDesc) {
+		var remMerchantPtr *string
+		if m := strings.TrimSpace(rem.MerchantName); m != "" {
+			remMerchantPtr = &m
+		}
+		if compat, _ := domain.EvaluateSameStatusDuplicateMerchant(remMerchantPtr, remDesc, merchantName, rawDesc, true); !compat {
 			continue
 		}
 		if existingExtID != nil && strings.TrimSpace(rem.ExternalID) != "" && strings.TrimSpace(rem.ExternalID) != strings.TrimSpace(*existingExtID) {

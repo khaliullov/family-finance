@@ -1455,6 +1455,7 @@ func (s *Service) PromoteBatch(
 									row.AccountAmountMinor, row.AccountCurrency,
 									row.AmountMinor, row.Currency,
 									row.ImportFingerprint, legacyPendingFp,
+									row.MerchantName, row.RawDescription,
 								)
 							case "pending":
 								// An incoming pending hold can be safely skipped only when:
@@ -1490,14 +1491,20 @@ func (s *Service) PromoteBatch(
 						}
 					}
 
-					// Exclude already-claimed pre-existing transactions AND any transaction carrying a
-					// conflicting non-empty external_id (distinct bank IDs must never be silently dropped).
-					eligiblePreMatches := filterConflictingExternalIDs(
+					// Exclude already-claimed pre-existing transactions, conflicting external_ids, >2s clearing
+					// collisions, and canonically contradictory merchants colliding on generic prefix aliases.
+					eligiblePreMatches := filterValidFingerprintMatches(
 						preExistingFpMatches[row.ImportFingerprint],
+						row.BookingStatus,
+						row.TransactionTime,
+						row.MerchantName,
+						row.RawDescription,
 						row.SourceExternalID,
 						claimedPreExistingIDs,
 					)
 					if len(eligiblePreMatches) > 0 {
+						canonRowDesc := CanonicalizeDescription(row.RawDescription)
+						normRowMerch := CleanMerchantName(row.MerchantName)
 						remainingNewForFp := 0
 						for j := rowIdx; j < len(stagedRows); j++ {
 							rj := stagedRows[j]
@@ -1505,11 +1512,14 @@ func (s *Service) PromoteBatch(
 								rj.ResolutionAction == ResolutionActionCommit &&
 								rj.DuplicateStatus == DuplicateStatusNew &&
 								rj.ImportFingerprint == row.ImportFingerprint &&
+								CanonicalizeDescription(rj.RawDescription) == canonRowDesc &&
+								CleanMerchantName(rj.MerchantName) == normRowMerch &&
+								domain.AbsDuration(rj.TransactionTime, row.TransactionTime) <= 2*time.Second &&
 								!externalIDsConflict(rj.SourceExternalID, row.SourceExternalID) {
 								remainingNewForFp++
 							}
 						}
-						unambiguous := (len(eligiblePreMatches) == 1 && !eligiblePreMatches[0].matchedManualAlias) ||
+						unambiguous := (len(eligiblePreMatches) == 1 && !eligiblePreMatches[0].matchedManualAlias && !eligiblePreMatches[0].matchedAmbiguous) ||
 							(len(eligiblePreMatches) > 1 && isHomogeneousMultiplicity(eligiblePreMatches) && remainingNewForFp >= len(eligiblePreMatches))
 						if !unambiguous {
 							return fmt.Errorf("%w: concurrent ambiguous fingerprint match detected for row %d during promotion; re-review required", ErrUnresolvedStagedRows, row.RowIndex)

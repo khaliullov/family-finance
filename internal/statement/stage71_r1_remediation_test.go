@@ -199,9 +199,9 @@ func TestStage71R1_CSV_ADV71003_Priority4ExactnessAndMultiplicity(t *testing.T) 
 		familyID, ownerUserID, accountID := setupStatementTenantFixture(t)
 		ext1, ext2 := "ext_m1", "ext_m2"
 		if err := database.WithFamilyTx(ctx, appPool, familyID, func(tx pgx.Tx) error {
-			fp := domain.ComputeCrossSourceFingerprint(accountID, "posted", &tExact, tExact, -30000, "RUB", "Bakery")
-			seedStatementPostedRow(t, ctx, tx, familyID, ownerUserID, accountID, &ext1, tExact, &tExact, fp, -30000, "Bakery")
-			seedStatementPostedRow(t, ctx, tx, familyID, ownerUserID, accountID, &ext2, tExact, &tExact, fp, -30000, "Bakery")
+			fp := domain.ComputeCrossSourceFingerprint(accountID, "posted", &tExact, tExact, -30000, "RUB", "Nordic Bakery")
+			seedStatementPostedRow(t, ctx, tx, familyID, ownerUserID, accountID, &ext1, tExact, &tExact, fp, -30000, "Nordic Bakery")
+			seedStatementPostedRow(t, ctx, tx, familyID, ownerUserID, accountID, &ext2, tExact, &tExact, fp, -30000, "Nordic Bakery")
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -222,7 +222,7 @@ func TestStage71R1_CSV_ADV71003_Priority4ExactnessAndMultiplicity(t *testing.T) 
 					AccountCurrency:    "RUB",
 					OperationType:      "purchase",
 					BookingStatus:      "posted",
-					RawDescription:     "Bakery - Card",
+					RawDescription:     "Nordic Bakery - Card",
 				},
 			})
 			return err
@@ -248,7 +248,7 @@ func TestStage71R1_CSV_ADV71003_Priority4ExactnessAndMultiplicity(t *testing.T) 
 					AccountCurrency:    "RUB",
 					OperationType:      "purchase",
 					BookingStatus:      "posted",
-					RawDescription:     "Bakery - Card",
+					RawDescription:     "Nordic Bakery - Card",
 				},
 				{
 					RowIndex:           2,
@@ -260,7 +260,7 @@ func TestStage71R1_CSV_ADV71003_Priority4ExactnessAndMultiplicity(t *testing.T) 
 					AccountCurrency:    "RUB",
 					OperationType:      "purchase",
 					BookingStatus:      "posted",
-					RawDescription:     "Bakery - Card",
+					RawDescription:     "Nordic Bakery - Card",
 				},
 			})
 			return err

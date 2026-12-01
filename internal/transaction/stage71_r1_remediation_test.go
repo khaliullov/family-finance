@@ -248,8 +248,8 @@ func TestStage71R1_ADV71001_NoFalseSuppressionOnSharedPostedTime(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			fp := domain.ComputeCrossSourceFingerprint(accID, "posted", &morning, morning, -50000, "RUB", "Coffee Shop - CSV")
-			seedTestBankTxWithEntry(t, ctx, tx, familyID, ownerUserID, accID, "posted", "purchase", nil, morning, &morning, fp, -50000, nil, "Coffee Shop - CSV", nil)
+			fp := domain.ComputeCrossSourceFingerprint(accID, "posted", &morning, morning, -50000, "RUB", "Coffee Spot - CSV")
+			seedTestBankTxWithEntry(t, ctx, tx, familyID, ownerUserID, accID, "posted", "purchase", nil, morning, &morning, fp, -50000, nil, "Coffee Spot - CSV", nil)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -265,7 +265,7 @@ func TestStage71R1_ADV71001_NoFalseSuppressionOnSharedPostedTime(t *testing.T) {
 				BookingStatus:     "posted",
 				TransactionTime:   morning.Add(400 * time.Millisecond),
 				SettledTime:       &midnight,
-				RawDescription:    "Coffee Shop",
+				RawDescription:    "Coffee Spot",
 			},
 		}, map[string]uuid.UUID{"acc_adv001_c": accID})
 		if stats.TransactionsSkipped != 1 || stats.TransactionsIngested != 0 {

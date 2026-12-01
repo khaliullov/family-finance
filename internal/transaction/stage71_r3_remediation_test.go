@@ -254,8 +254,10 @@ func TestStage71R3_ADV71R2001_AdversarialMatrix(t *testing.T) {
 			wantSkipped int
 			wantIng     int
 		}{
-			// Exact duplicate Coffee Shop - CSV vs Coffee Shop without conflicting merchant metadata
-			{"ValidSameStatus_CoffeeShopCSV_vs_CoffeeShop", "Coffee Shop - CSV", nil, "Coffee Shop", "", 1, 0},
+			// Exact duplicate Coffee Spot - CSV vs Coffee Spot (contains non-stopword merchant "spot")
+			{"ValidSameStatus_CoffeeSpotCSV_vs_CoffeeSpot", "Coffee Spot - CSV", nil, "Coffee Spot", "", 1, 0},
+			// Blocked: generic stopwords-only Coffee Shop - CSV vs Coffee Shop must not match on comment bridge
+			{"BlockedSameStatus_CoffeeShopCSV_vs_CoffeeShop", "Coffee Shop - CSV", nil, "Coffee Shop", "", 0, 1},
 			// Blocked: unshared significant merchant_name "Hotel" vs nil even when exact amount & txTime
 			{"BlockedSameStatus_Purchase_vs_PurchaseHotelWithMerchant", "Purchase", nil, "Purchase - Hotel", "Hotel", 0, 1},
 			// Blocked: conflicting merchant names
